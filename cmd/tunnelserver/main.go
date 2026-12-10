@@ -250,8 +250,13 @@ func (a *api) handleWS(w http.ResponseWriter, r *http.Request) {
 	if err := s.Run(a.ctx); err != nil {
 		a.logger.Info("tunnel ended", "session", id, "error", err)
 	}
-	a.reg.Remove(id)
-	a.m.SetActiveTunnels(a.reg.Count())
+	// Keep the route registered briefly after disconnect: Match still finds
+	// offline sessions, so public requests in this window get 502 (tunnel
+	// unavailable) rather than 404 (route does not exist).
+	time.AfterFunc(2*time.Second, func() {
+		a.reg.Remove(id)
+		a.m.SetActiveTunnels(a.reg.Count())
+	})
 }
 
 func sendControlError(ws *websocket.Conn, code, message string) {

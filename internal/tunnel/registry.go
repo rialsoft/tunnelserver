@@ -166,7 +166,10 @@ func (r *Registry) List() []*Session {
 	return out
 }
 
-// Match returns the online session with the longest matching route prefix.
+// Match returns the registered session with the longest matching route prefix.
+// Offline sessions are kept matchable briefly after disconnect so the proxy can
+// answer 502 instead of 404 during that grace period; callers must check
+// Session.IsOnline before attempting a round trip.
 func (r *Registry) Match(path string) (*Session, protocol.RouteSpec, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -174,9 +177,6 @@ func (r *Registry) Match(path string) (*Session, protocol.RouteSpec, bool) {
 	var bestRoute protocol.RouteSpec
 	bestLen := -1
 	for _, s := range r.sessions {
-		if !s.IsOnline() {
-			continue
-		}
 		for _, route := range s.Routes {
 			if !matchPrefix(path, route.Prefix) {
 				continue

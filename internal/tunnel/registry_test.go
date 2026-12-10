@@ -74,22 +74,18 @@ func TestLongestPrefixMatch(t *testing.T) {
 	}
 }
 
-func TestMatchSkipsOfflineSessions(t *testing.T) {
+// TestOfflineSessionStillMatches memastikan rute tetap bisa ditemukan selama
+// grace period setelah koneksi client putus, agar proxy dapat membalas 502.
+func TestOfflineSessionStillMatches(t *testing.T) {
 	reg := NewRegistry(true)
-	s := NewSession("s1", "l1", []protocol.RouteSpec{{Prefix: "/api", Target: "http://127.0.0.1:1"}}, nil)
+	s := NewSession("s1", "l1", []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, nil)
+	s.SetOnline(false)
 	if err := reg.Add(s); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := reg.Match("/api/x"); ok {
-		t.Fatal("sesi offline tidak boleh cocok")
-	}
-	s.SetOnline(true)
-	if _, _, ok := reg.Match("/api/x"); !ok {
-		t.Fatal("sesi online harus cocok")
-	}
-	s.SetOnline(false)
-	if _, _, ok := reg.Match("/api/x"); ok {
-		t.Fatal("sesi offline tidak boleh cocok")
+	got, route, ok := reg.Match("/x")
+	if !ok || got != s || route.Prefix != "/x" {
+		t.Fatalf("sesi offline harus tetap cocok: got %v %+v %v", got, route, ok)
 	}
 }
 

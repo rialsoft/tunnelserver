@@ -283,6 +283,26 @@ func TestErrorMapping(t *testing.T) {
 	})
 }
 
+// TestOfflineSessionReturnsBadGateway memakai sesi yang memang sudah offline
+// (bukan koneksi yang diputus di tengah request): Match harus tetap menemukan
+// rutenya sehingga proxy membalas 502, bukan 404.
+func TestOfflineSessionReturnsBadGateway(t *testing.T) {
+	reg := tunnel.NewRegistry(true)
+	s := tunnel.NewSession("s1", "l1", []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, nil)
+	s.SetOnline(false)
+	if err := reg.Add(s); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	rec := httptest.NewRecorder()
+	newHandler(reg, a, rl, config.Default()).ServeHTTP(rec, reqTo("/x"))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("got %d, want 502", rec.Code)
+	}
+}
+
 func TestProxyAbortsOnMidStreamErrorAndCountsIt(t *testing.T) {
 	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/sse", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
 		m, err := protocol.ReadControl(ws)
