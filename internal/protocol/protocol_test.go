@@ -1,9 +1,12 @@
 package protocol
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -136,5 +139,70 @@ func TestWriteControl(t *testing.T) {
 	ws.Close()
 	if got.Type != TypeRegister || len(got.Routes) != 1 || got.Routes[0].Prefix != "/ollama" {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+type contractGolden struct {
+	Version     int                        `json:"version"`
+	Subprotocol string                     `json:"subprotocol"`
+	ControlPath string                     `json:"control_path"`
+	Messages    map[string]json.RawMessage `json:"messages"`
+	BinaryChunk struct {
+		ID         uint64 `json:"id"`
+		PayloadHex string `json:"payload_hex"`
+		FrameHex   string `json:"frame_hex"`
+	} `json:"binary_chunk"`
+}
+
+func TestContractGoldenVectors(t *testing.T) {
+	b, err := os.ReadFile("testdata/contract.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var golden contractGolden
+	if err := json.Unmarshal(b, &golden); err != nil {
+		t.Fatal(err)
+	}
+	if golden.Version != Version {
+		t.Fatalf("golden version = %d, want %d", golden.Version, Version)
+	}
+	if golden.Subprotocol != Subprotocol {
+		t.Fatalf("golden subprotocol = %q, want %q", golden.Subprotocol, Subprotocol)
+	}
+	if golden.ControlPath != ControlPath {
+		t.Fatalf("golden control path = %q, want %q", golden.ControlPath, ControlPath)
+	}
+
+	for typ, raw := range golden.Messages {
+		m, err := DecodeControl(raw)
+		if err != nil {
+			t.Errorf("DecodeControl(%q): %v", typ, err)
+			continue
+		}
+		if m.Type != typ {
+			t.Errorf("DecodeControl(%q).Type = %q", typ, m.Type)
+		}
+	}
+
+	payload, err := hex.DecodeString(golden.BinaryChunk.PayloadHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := hex.DecodeString(golden.BinaryChunk.FrameHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(payload, []byte("hello")) {
+		t.Fatalf("golden payload = %q, want %q", payload, "hello")
+	}
+	if got := EncodeChunk(golden.BinaryChunk.ID, payload); !bytes.Equal(got, frame) {
+		t.Fatalf("EncodeChunk(%d, hello) = %x, want %x", golden.BinaryChunk.ID, got, frame)
+	}
+	id, decoded, err := DecodeChunk(frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != golden.BinaryChunk.ID || !bytes.Equal(decoded, payload) {
+		t.Fatalf("DecodeChunk(frame) = %d, %q, %v; want %d, %q", id, decoded, err, golden.BinaryChunk.ID, payload)
 	}
 }

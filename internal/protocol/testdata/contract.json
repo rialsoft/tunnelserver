@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "subprotocol": "rayltunnel.1",
+  "control_path": "/_rayltunnel/connect",
+  "messages": {
+    "register": {"v":1,"type":"register","routes":[{"prefix":"/ollama","target":"http://127.0.0.1:11434","strip_prefix":true}]},
+    "registered": {"v":1,"type":"registered","id":0,"session_id":"s1","routes":[],"base_url":"https://tunnel.example.com"},
+    "request": {"v":1,"type":"request","id":7,"method":"POST","path":"/ollama/v1/chat","raw_query":"stream=true","headers":{"Content-Type":["application/json"]},"has_body":true},
+    "response_start": {"v":1,"type":"response_start","id":7,"status":200,"headers":{"Content-Type":["text/event-stream"]}},
+    "stream_error": {"v":1,"type":"stream_error","id":7,"message":"upstream died"},
+    "error": {"v":1,"type":"error","code":"bad_routes","message":"invalid route"},
+    "close": {"v":1,"type":"close","message":"shutdown"}
+  },
+  "binary_chunk": {"id":7,"payload_hex":"68656c6c6f","frame_hex":"000000000000000768656c6c6f"}
+}
