@@ -1,0 +1,431 @@
+package proxy
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/rialsoft/tunnelserver/internal/acl"
+	"github.com/rialsoft/tunnelserver/internal/config"
+	"github.com/rialsoft/tunnelserver/internal/protocol"
+	"github.com/rialsoft/tunnelserver/internal/ratelimit"
+	"github.com/rialsoft/tunnelserver/internal/tunnel"
+)
+
+type stubMetrics struct{}
+
+func (stubMetrics) IncRequest(string)                {}
+func (stubMetrics) ObserveDuration(time.Duration)    {}
+func (stubMetrics) AddBytes(string, int64)           {}
+func (stubMetrics) IncBlocked(string)                {}
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func newHandler(reg *tunnel.Registry, a *acl.Matcher, rl *ratelimit.Registry, cfg config.Config) http.Handler {
+	return NewHandler(reg, a, rl, stubMetrics{}, testLogger(), cfg)
+}
+
+func newSession(t *testing.T, routes []protocol.RouteSpec, script func(*websocket.Conn)) (*tunnel.Session, func()) {
+	t.Helper()
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		script(ws)
+	}))
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		srv.Close()
+		t.Fatal(err)
+	}
+	s := tunnel.NewSession("s1", "l1", routes, ws)
+	s.SetOnline(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	return s, func() {
+		cancel()
+		s.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("Run tidak berhenti")
+		}
+		srv.Close()
+	}
+}
+
+func respondOK(ws *websocket.Conn, id uint64, body string) {
+	protocol.WriteControl(ws, protocol.Message{
+		V: protocol.Version, Type: protocol.TypeResponseStart, ID: id,
+		Status: 200, Headers: http.Header{"Content-Type": []string{"text/plain"}},
+	})
+	ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(id, []byte(body)))
+	ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(id, nil))
+}
+
+func reqTo(path string) *http.Request {
+	r := httptest.NewRequest("GET", path, nil)
+	r.RemoteAddr = "198.51.100.20:1234"
+	return r
+}
+
+type timedRecorder struct {
+	header http.Header
+	code   int
+	first  chan struct{}
+	once   sync.Once
+}
+
+func newTimedRecorder() *timedRecorder {
+	return &timedRecorder{header: make(http.Header), first: make(chan struct{})}
+}
+func (r *timedRecorder) Header() http.Header         { return r.header }
+func (r *timedRecorder) WriteHeader(code int)        { r.code = code }
+func (r *timedRecorder) Flush()                      {}
+func (r *timedRecorder) Write(b []byte) (int, error) {
+	r.once.Do(func() { close(r.first) })
+	return len(b), nil
+}
+
+func TestProxyStreamsSSEWithoutBuffering(t *testing.T) {
+	third := make(chan struct{})
+	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/sse", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+		m, err := protocol.ReadControl(ws)
+		if err != nil {
+			t.Errorf("read: %v", err)
+			return
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart, ID: m.ID,
+			Status: 200, Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
+		})
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, []byte("data: 1\n\n")))
+		time.Sleep(150 * time.Millisecond)
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, []byte("data: 2\n\n")))
+		time.Sleep(150 * time.Millisecond)
+		close(third)
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, []byte("data: 3\n\n")))
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, nil))
+	})
+	defer cleanup()
+
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	h := newHandler(reg, a, rl, config.Default())
+
+	rec := newTimedRecorder()
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, reqTo("/sse/events"))
+		close(done)
+	}()
+	select {
+	case <-rec.first:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler tidak menulis potongan pertama")
+	}
+	select {
+	case <-third:
+		t.Fatal("potongan pertama ditulis setelah potongan ketiga dikirim")
+	default:
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler tidak selesai")
+	}
+	if rec.code != 200 {
+		t.Fatalf("status = %d", rec.code)
+	}
+}
+
+func TestErrorMapping(t *testing.T) {
+	cfg := config.Default()
+	cfg.RateLimit = config.RateLimitConfig{
+		GlobalPerIPRate: 100, GlobalPerIPBurst: 1,
+		PerTunnelRate: 100, PerTunnelBurst: 100,
+	}
+
+	t.Run("no route", func(t *testing.T) {
+		reg := tunnel.NewRegistry(true)
+		a, _ := acl.NewMatcher(nil, nil)
+		rl := ratelimit.NewRegistry(cfg.RateLimit)
+		defer rl.Stop()
+		rec := httptest.NewRecorder()
+		newHandler(reg, a, rl, cfg).ServeHTTP(rec, reqTo("/missing"))
+		if rec.Code != 404 {
+			t.Fatalf("got %d", rec.Code)
+		}
+	})
+
+	t.Run("acl deny", func(t *testing.T) {
+		reg := tunnel.NewRegistry(true)
+		a, _ := acl.NewMatcher(nil, []string{"198.51.100.0/24"})
+		rl := ratelimit.NewRegistry(cfg.RateLimit)
+		defer rl.Stop()
+		rec := httptest.NewRecorder()
+		newHandler(reg, a, rl, cfg).ServeHTTP(rec, reqTo("/x"))
+		if rec.Code != 403 {
+			t.Fatalf("got %d", rec.Code)
+		}
+	})
+
+	t.Run("rate limited", func(t *testing.T) {
+		s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+			for {
+				m, err := protocol.ReadControl(ws)
+				if err != nil {
+					return
+				}
+				respondOK(ws, m.ID, "ok")
+			}
+		})
+		defer cleanup()
+		reg := tunnel.NewRegistry(true)
+		reg.Add(s)
+		a, _ := acl.NewMatcher(nil, nil)
+		rl := ratelimit.NewRegistry(cfg.RateLimit)
+		defer rl.Stop()
+		h := newHandler(reg, a, rl, cfg)
+		first := httptest.NewRecorder()
+		h.ServeHTTP(first, reqTo("/x"))
+		if first.Code != 200 {
+			t.Fatalf("first got %d", first.Code)
+		}
+		second := httptest.NewRecorder()
+		h.ServeHTTP(second, reqTo("/x"))
+		if second.Code != 429 || second.Header().Get("Retry-After") == "" {
+			t.Fatalf("second got %d %v", second.Code, second.Header())
+		}
+	})
+
+	t.Run("session offline", func(t *testing.T) {
+		s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+			// Terima request lalu putuskan: sesi menjadi offline di tengah request.
+			ws.ReadMessage()
+			ws.Close()
+		})
+		defer cleanup()
+		reg := tunnel.NewRegistry(true)
+		reg.Add(s)
+		a, _ := acl.NewMatcher(nil, nil)
+		rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+		defer rl.Stop()
+		rec := httptest.NewRecorder()
+		newHandler(reg, a, rl, cfg).ServeHTTP(rec, reqTo("/x"))
+		if rec.Code != 502 {
+			t.Fatalf("got %d", rec.Code)
+		}
+	})
+
+	t.Run("stream error", func(t *testing.T) {
+		s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+			m, err := protocol.ReadControl(ws)
+			if err != nil {
+				return
+			}
+			protocol.WriteControl(ws, protocol.Message{
+				V: protocol.Version, Type: protocol.TypeStreamError,
+				ID: m.ID, Message: "upstream unavailable",
+			})
+		})
+		defer cleanup()
+		reg := tunnel.NewRegistry(true)
+		reg.Add(s)
+		a, _ := acl.NewMatcher(nil, nil)
+		rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+		defer rl.Stop()
+		rec := httptest.NewRecorder()
+		newHandler(reg, a, rl, cfg).ServeHTTP(rec, reqTo("/x"))
+		if rec.Code != 502 {
+			t.Fatalf("got %d", rec.Code)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+			for {
+				if _, _, err := ws.ReadMessage(); err != nil {
+					return
+				}
+			}
+		})
+		defer cleanup()
+		s.IdleTimeout = 100 * time.Millisecond
+		reg := tunnel.NewRegistry(true)
+		reg.Add(s)
+		a, _ := acl.NewMatcher(nil, nil)
+		rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+		defer rl.Stop()
+		rec := httptest.NewRecorder()
+		newHandler(reg, a, rl, cfg).ServeHTTP(rec, reqTo("/x"))
+		if rec.Code != 504 {
+			t.Fatalf("got %d", rec.Code)
+		}
+	})
+}
+
+func TestHopByHopHeadersStripped(t *testing.T) {
+	seen := make(chan protocol.Message, 1)
+	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+		m, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		seen <- m
+		respondOK(ws, m.ID, "ok")
+	})
+	defer cleanup()
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+
+	r := reqTo("/x/y")
+	r.Host = "public.example"
+	for k, v := range map[string]string{
+		"Connection":      "keep-alive",
+		"Keep-Alive":      "timeout=5",
+		"X-Forwarded-For": "1.2.3.4",
+		"Authorization":   "Bearer public-token",
+		"X-Custom":        "kept",
+	} {
+		r.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	newHandler(reg, a, rl, config.Default()).ServeHTTP(rec, r)
+	if rec.Code != 200 {
+		t.Fatalf("got %d", rec.Code)
+	}
+	var m protocol.Message
+	select {
+	case m = <-seen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request tidak diterima client")
+	}
+	for _, k := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "TE", "Trailer", "Transfer-Encoding", "Upgrade", "Host"} {
+		if _, ok := m.Headers[http.CanonicalHeaderKey(k)]; ok {
+			t.Errorf("header %s tidak boleh diteruskan", k)
+		}
+	}
+	if got := m.Headers.Get("X-Forwarded-For"); got != "198.51.100.20" {
+		t.Errorf("X-Forwarded-For = %q", got)
+	}
+	if got := m.Headers.Get("X-Aitunnel-Session"); got != "s1" {
+		t.Errorf("X-Aitunnel-Session = %q", got)
+	}
+	if got := m.Headers.Get("X-Forwarded-Host"); got != "public.example" {
+		t.Errorf("X-Forwarded-Host = %q", got)
+	}
+	if got := m.Headers.Get("X-Forwarded-Proto"); got != "http" {
+		t.Errorf("X-Forwarded-Proto = %q", got)
+	}
+	if got := m.Headers.Get("Authorization"); got != "Bearer public-token" {
+		t.Errorf("Authorization = %q", got)
+	}
+	if got := m.Headers.Get("X-Custom"); got != "kept" {
+		t.Errorf("X-Custom = %q", got)
+	}
+}
+
+func TestIngressRouteMatching(t *testing.T) {
+	seen := make(chan string, 2)
+	script := func(name string) func(*websocket.Conn) {
+		return func(ws *websocket.Conn) {
+			for {
+				m, err := protocol.ReadControl(ws)
+				if err != nil {
+					return
+				}
+				seen <- name + ":" + m.Path
+				respondOK(ws, m.ID, "ok")
+			}
+		}
+	}
+	s1, c1 := newSession(t, []protocol.RouteSpec{{Prefix: "/api", Target: "http://127.0.0.1:1", StripPrefix: true}}, script("s1"))
+	defer c1()
+	s2, c2 := newSession(t, []protocol.RouteSpec{{Prefix: "/api/v1", Target: "http://127.0.0.1:2", StripPrefix: true}}, script("s2"))
+	defer c2()
+	s1.ID = "s1"
+	s2.ID = "s2"
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s1)
+	reg.Add(s2)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	h := newHandler(reg, a, rl, config.Default())
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, reqTo("/api/v1/chat"))
+	if rec.Code != 200 {
+		t.Fatalf("got %d", rec.Code)
+	}
+	select {
+	case got := <-seen:
+		if got != "s2:/chat" {
+			t.Fatalf("routing = %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request tidak diterima")
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqTo("/apiary"))
+	if rec.Code != 404 {
+		t.Fatalf("/apiary got %d", rec.Code)
+	}
+}
+
+func TestResponseHeadersSanitized(t *testing.T) {
+	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+		m, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart, ID: m.ID, Status: 201,
+			Headers: http.Header{
+				"Content-Type":  []string{"text/plain"},
+				"Content-Length": []string{"99"},
+				"Connection":    []string{"keep-alive"},
+			},
+		})
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, []byte("ok")))
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, nil))
+	})
+	defer cleanup()
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	rec := httptest.NewRecorder()
+	newHandler(reg, a, rl, config.Default()).ServeHTTP(rec, reqTo("/x"))
+	if rec.Code != 201 || rec.Body.String() != "ok" {
+		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Content-Length") != "" {
+		t.Fatal("Content-Length tidak boleh diteruskan")
+	}
+	if _, ok := rec.Header()["Connection"]; ok {
+		t.Fatal("Connection tidak boleh diteruskan")
+	}
+}

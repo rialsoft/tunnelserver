@@ -1,0 +1,242 @@
+// Package proxy serves public HTTP ingress and forwards requests over tunnel
+// sessions without buffering response bodies.
+package proxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/rialsoft/tunnelserver/internal/acl"
+	"github.com/rialsoft/tunnelserver/internal/config"
+	"github.com/rialsoft/tunnelserver/internal/protocol"
+	"github.com/rialsoft/tunnelserver/internal/ratelimit"
+	"github.com/rialsoft/tunnelserver/internal/tunnel"
+)
+
+// Metrics is the minimal metrics surface the proxy depends on.
+type Metrics interface {
+	IncRequest(status string)
+	ObserveDuration(d time.Duration)
+	AddBytes(dir string, n int64)
+	IncBlocked(reason string)
+}
+
+// labeledMetrics is implemented by the concrete Prometheus-backed Metrics.
+type labeledMetrics interface {
+	IncRequestWithLabels(tunnelID, route, status string)
+}
+
+type handler struct {
+	reg     *tunnel.Registry
+	acl     *acl.Matcher
+	rl      *ratelimit.Registry
+	m       Metrics
+	log     *slog.Logger
+	cfg     config.Config
+	trusted []*net.IPNet
+}
+
+// NewHandler builds the public ingress handler.
+func NewHandler(reg *tunnel.Registry, a *acl.Matcher, rl *ratelimit.Registry, m Metrics, log *slog.Logger, cfg config.Config) http.Handler {
+	trusted := make([]*net.IPNet, 0, len(cfg.TrustedProxies))
+	for _, s := range cfg.TrustedProxies {
+		if _, n, err := net.ParseCIDR(s); err == nil {
+			trusted = append(trusted, n)
+		}
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	return &handler{reg: reg, acl: a, rl: rl, m: m, log: log, cfg: cfg, trusted: trusted}
+}
+
+var hopByHop = map[string]bool{
+	"Connection": true, "Keep-Alive": true, "Proxy-Authenticate": true,
+	"Proxy-Authorization": true, "TE": true, "Trailer": true,
+	"Transfer-Encoding": true, "Upgrade": true,
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	ip := acl.PublicIP(r, h.trusted)
+	if ip == nil || !h.acl.Allowed(ip) {
+		h.m.IncBlocked("acl")
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+
+	session, route, ok := h.reg.Match(r.URL.Path)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	ipKey := ""
+	if ip != nil {
+		ipKey = ip.String()
+	}
+	allowed, retry := h.rl.Allow(ipKey, session.ID, route.Prefix)
+	if !allowed {
+		h.m.IncBlocked("rate_limit")
+		seconds := int64(math.Ceil(retry.Seconds()))
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+		return
+	}
+	if !session.IsOnline() {
+		finish(h, session, route, http.StatusBadGateway, started, 0, 0)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+
+	path := r.URL.Path
+	if route.StripPrefix {
+		path = protocol.StripPath(path, route.Prefix)
+	}
+	hasBody := r.ContentLength != 0
+	req := protocol.Message{
+		V: protocol.Version, Type: protocol.TypeRequest,
+		Method: r.Method, Path: path, RawQuery: r.URL.RawQuery,
+		Headers: sanitizeRequestHeaders(r, ip, session.ID),
+		HasBody: hasBody,
+	}
+	var body io.Reader
+	var counter *countingReader
+	if hasBody && r.Body != nil {
+		counter = &countingReader{r: io.LimitReader(r.Body, h.cfg.Limits.MaxRequestBodyBytes)}
+		body = counter
+	}
+
+	status, respHeaders, respBody, err := session.RoundTrip(r.Context(), req, body)
+	if err != nil {
+		code := mapRoundTripError(err)
+		h.log.Warn("tunnel round trip failed", "session", session.ID, "route", route.Prefix, "error", err)
+		finish(h, session, route, code, started, 0, 0)
+		http.Error(w, http.StatusText(code), code)
+		return
+	}
+
+	for k, values := range sanitizeResponseHeaders(respHeaders) {
+		w.Header()[k] = values
+	}
+	w.WriteHeader(status)
+
+	var written int64
+	buf := make([]byte, 32<<10)
+	limited := io.LimitReader(respBody, h.cfg.Limits.MaxResponseBodyBytes)
+	for {
+		n, readErr := limited.Read(buf)
+		if n > 0 {
+			if _, err := w.Write(buf[:n]); err != nil {
+				h.log.Warn("write response", "error", err)
+				break
+			}
+			written += int64(n)
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			h.log.Warn("read tunnel response", "error", readErr)
+			break
+		}
+	}
+	respBody.Close()
+	var requestBytes int64
+	if counter != nil {
+		requestBytes = counter.n
+	}
+	finish(h, session, route, status, started, requestBytes, written)
+}
+
+func finish(h *handler, s *tunnel.Session, route protocol.RouteSpec, status int, started time.Time, reqBytes, respBytes int64) {
+	code := strconv.Itoa(status)
+	if lm, ok := h.m.(labeledMetrics); ok {
+		lm.IncRequestWithLabels(s.ID, route.Prefix, code)
+	} else {
+		h.m.IncRequest(code)
+	}
+	h.m.ObserveDuration(time.Since(started))
+	if reqBytes > 0 {
+		h.m.AddBytes("request", reqBytes)
+	}
+	if respBytes > 0 {
+		h.m.AddBytes("response", respBytes)
+	}
+}
+
+func mapRoundTripError(err error) int {
+	msg := strings.ToLower(err.Error())
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout") || strings.Contains(msg, "idle") {
+		return http.StatusGatewayTimeout
+	}
+	if strings.Contains(msg, "max streams") {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusBadGateway
+}
+
+func sanitizeRequestHeaders(r *http.Request, ip net.IP, sessionID string) http.Header {
+	out := make(http.Header, len(r.Header)+4)
+	for k, values := range r.Header {
+		canonical := http.CanonicalHeaderKey(k)
+		if hopByHop[canonical] || canonical == "Host" || canonical == "X-Forwarded-For" ||
+			canonical == "X-Forwarded-Proto" || canonical == "X-Forwarded-Host" ||
+			canonical == "X-Aitunnel-Session" {
+			continue
+		}
+		for _, v := range values {
+			out.Add(canonical, v)
+		}
+	}
+	if ip != nil {
+		out.Set("X-Forwarded-For", ip.String())
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if proto == "" {
+		proto = "http"
+	}
+	out.Set("X-Forwarded-Proto", proto)
+	out.Set("X-Forwarded-Host", r.Host)
+	out.Set("X-Aitunnel-Session", sessionID)
+	return out
+}
+
+func sanitizeResponseHeaders(src http.Header) http.Header {
+	out := make(http.Header, len(src))
+	for k, values := range src {
+		canonical := http.CanonicalHeaderKey(k)
+		if hopByHop[canonical] || canonical == "Content-Length" {
+			continue
+		}
+		for _, v := range values {
+			out.Add(canonical, v)
+		}
+	}
+	return out
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
