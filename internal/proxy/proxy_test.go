@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -304,6 +305,32 @@ func TestMapRoundTripErrorUsesSentinels(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeNetError struct {
+	msg     string
+	timeout bool
+}
+
+func (e fakeNetError) Error() string   { return e.msg }
+func (e fakeNetError) Timeout() bool   { return e.timeout }
+func (e fakeNetError) Temporary() bool { return e.timeout }
+
+var _ net.Error = fakeNetError{}
+
+func TestMapRoundTripErrorClassifiesTransportTimeouts(t *testing.T) {
+	t.Run("read deadline", func(t *testing.T) {
+		err := fmt.Errorf("read control: %w", fakeNetError{msg: "i/o timeout", timeout: true})
+		if got := mapRoundTripError(err); got != http.StatusGatewayTimeout {
+			t.Fatalf("got %d, want 504", got)
+		}
+	})
+	t.Run("non-timeout network error", func(t *testing.T) {
+		err := fmt.Errorf("read control: %w", fakeNetError{msg: "connection refused"})
+		if got := mapRoundTripError(err); got != http.StatusBadGateway {
+			t.Fatalf("got %d, want 502", got)
+		}
+	})
 }
 
 // TestStreamErrorMessageDoesNotMapToTimeout verifies that a client-reported

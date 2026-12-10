@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync"
 	"time"
@@ -36,6 +37,14 @@ func (e *taggedError) Unwrap() []error { return []error{e.cause, e.sentinel} }
 
 func tagged(sentinel, cause error) error {
 	return &taggedError{cause: cause, sentinel: sentinel}
+}
+
+// isTransportTimeout reports whether err (or anything it wraps) is a network
+// deadline error. Gorilla returns a net.Error with Timeout() true when a
+// SetReadDeadline/SetWriteDeadline elapses; these are genuine gateway timeouts.
+func isTransportTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // Run drives the client WebSocket until it closes, the context is cancelled,
@@ -300,6 +309,11 @@ func (s *Session) err() error {
 
 func (s *Session) stop(cause error) error {
 	var ret error
+	// Classify socket deadline failures by type, not by message text, so the
+	// session error returned to in-flight requests still maps to 504.
+	if isTransportTimeout(cause) {
+		cause = tagged(ErrStreamTimeout, cause)
+	}
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		if cause != nil && s.closeErr == nil {

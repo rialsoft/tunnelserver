@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,25 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/rialsoft/tunnelserver/internal/protocol"
 )
+
+type timeoutNetError struct{}
+
+func (timeoutNetError) Error() string   { return "i/o timeout" }
+func (timeoutNetError) Timeout() bool   { return true }
+func (timeoutNetError) Temporary() bool { return true }
+
+func TestStopClassifiesTransportDeadlineAsStreamTimeout(t *testing.T) {
+	s := NewSession("s1", "l1", nil, nil)
+	cause := fmt.Errorf("read control: %w", timeoutNetError{})
+	s.stop(cause)
+	got := s.err()
+	if !errors.Is(got, ErrStreamTimeout) {
+		t.Fatalf("session error %v does not wrap ErrStreamTimeout", got)
+	}
+	if got.Error() != cause.Error() {
+		t.Fatalf("message changed: got %q, want %q", got.Error(), cause.Error())
+	}
+}
 
 // newWSSession starts a scripted WebSocket peer and a live Session driven by
 // Run. The peer script runs in the HTTP server goroutine.
