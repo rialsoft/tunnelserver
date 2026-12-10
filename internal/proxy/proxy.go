@@ -84,12 +84,14 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ip := acl.PublicIP(r, h.trusted)
 	if ip == nil || !h.acl.Allowed(ip) {
 		h.m.IncBlocked("acl")
+		finish(h, nil, protocol.RouteSpec{}, http.StatusForbidden, started, 0, 0)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
 	session, route, ok := h.reg.Match(r.URL.Path)
 	if !ok {
+		finish(h, nil, protocol.RouteSpec{}, http.StatusNotFound, started, 0, 0)
 		http.NotFound(w, r)
 		return
 	}
@@ -101,6 +103,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	allowed, retry := h.rl.Allow(ipKey, session.ID, route.Prefix)
 	if !allowed {
 		h.m.IncBlocked("rate_limit")
+		finish(h, session, route, http.StatusTooManyRequests, started, 0, 0)
 		seconds := int64(math.Ceil(retry.Seconds()))
 		if seconds < 1 {
 			seconds = 1
@@ -218,27 +221,34 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func finish(h *handler, s *tunnel.Session, route protocol.RouteSpec, status int, started time.Time, reqBytes, respBytes int64) {
 	code := strconv.Itoa(status)
+	// Blocked requests can be rejected before a tunnel or route is known;
+	// keep their labels empty instead of dereferencing a nil session.
+	tunnelID, routePrefix := "", ""
+	if s != nil {
+		tunnelID = s.ID
+		routePrefix = route.Prefix
+	}
 	if lm, ok := h.m.(labeledMetrics); ok {
-		lm.IncRequestWithLabels(s.ID, route.Prefix, code)
+		lm.IncRequestWithLabels(tunnelID, routePrefix, code)
 	} else {
 		h.m.IncRequest(code)
 	}
 	elapsed := time.Since(started)
 	if lm, ok := h.m.(labeledDuration); ok {
-		lm.ObserveDurationWithLabels(s.ID, route.Prefix, elapsed)
+		lm.ObserveDurationWithLabels(tunnelID, routePrefix, elapsed)
 	} else {
 		h.m.ObserveDuration(elapsed)
 	}
 	if reqBytes > 0 {
 		if lb, ok := h.m.(labeledBytes); ok {
-			lb.AddBytesWithLabels(s.ID, "request", reqBytes)
+			lb.AddBytesWithLabels(tunnelID, "request", reqBytes)
 		} else {
 			h.m.AddBytes("request", reqBytes)
 		}
 	}
 	if respBytes > 0 {
 		if lb, ok := h.m.(labeledBytes); ok {
-			lb.AddBytesWithLabels(s.ID, "response", respBytes)
+			lb.AddBytesWithLabels(tunnelID, "response", respBytes)
 		} else {
 			h.m.AddBytes("response", respBytes)
 		}

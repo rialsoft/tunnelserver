@@ -355,6 +355,7 @@ type countingMetrics struct {
 	streamErrors atomic.Int64
 	mu           sync.Mutex
 	statuses     []string
+	durations    []time.Duration
 }
 
 func (m *countingMetrics) IncStreamErrors() { m.streamErrors.Add(1) }
@@ -363,6 +364,12 @@ func (m *countingMetrics) IncRequest(status string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.statuses = append(m.statuses, status)
+}
+
+func (m *countingMetrics) ObserveDuration(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.durations = append(m.durations, d)
 }
 
 func (m *countingMetrics) recorded(status string) bool {
@@ -374,6 +381,124 @@ func (m *countingMetrics) recorded(status string) bool {
 		}
 	}
 	return false
+}
+
+func (m *countingMetrics) durationCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.durations)
+}
+
+type labeledCountingMetrics struct {
+	countingMetrics
+	mu              sync.Mutex
+	requestLabels   [][3]string
+	durationSamples int
+}
+
+func (m *labeledCountingMetrics) IncRequestWithLabels(tunnelID, route, status string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requestLabels = append(m.requestLabels, [3]string{tunnelID, route, status})
+}
+
+func (m *labeledCountingMetrics) ObserveDurationWithLabels(tunnelID, route string, d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.durationSamples++
+}
+
+func TestBlockedStatusesCounted(t *testing.T) {
+	limitCfg := config.RateLimitConfig{
+		GlobalPerIPRate: 100, GlobalPerIPBurst: 100,
+		PerTunnelRate: 100, PerTunnelBurst: 100,
+	}
+
+	t.Run("no route", func(t *testing.T) {
+		reg := tunnel.NewRegistry(true)
+		a, _ := acl.NewMatcher(nil, nil)
+		rl := ratelimit.NewRegistry(limitCfg)
+		defer rl.Stop()
+		m := &countingMetrics{}
+		rec := httptest.NewRecorder()
+		NewHandler(reg, a, rl, m, testLogger(), config.Default()).ServeHTTP(rec, reqTo("/missing"))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("got %d, want 404", rec.Code)
+		}
+		if !m.recorded("404") {
+			t.Fatalf("metrik status 404 tidak tercatat: %v", m.statuses)
+		}
+		if got := m.durationCount(); got != 1 {
+			t.Fatalf("durasi tercatat %d kali, want 1", got)
+		}
+	})
+
+	t.Run("acl deny", func(t *testing.T) {
+		reg := tunnel.NewRegistry(true)
+		a, _ := acl.NewMatcher(nil, []string{"198.51.100.0/24"})
+		rl := ratelimit.NewRegistry(limitCfg)
+		defer rl.Stop()
+		m := &countingMetrics{}
+		rec := httptest.NewRecorder()
+		NewHandler(reg, a, rl, m, testLogger(), config.Default()).ServeHTTP(rec, reqTo("/x"))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("got %d, want 403", rec.Code)
+		}
+		if !m.recorded("403") {
+			t.Fatalf("metrik status 403 tidak tercatat: %v", m.statuses)
+		}
+		if got := m.durationCount(); got != 1 {
+			t.Fatalf("durasi tercatat %d kali, want 1", got)
+		}
+	})
+
+	t.Run("rate limited", func(t *testing.T) {
+		s := tunnel.NewSession("s1", "l1", []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, nil)
+		s.SetOnline(false)
+		reg := tunnel.NewRegistry(true)
+		if err := reg.Add(s); err != nil {
+			t.Fatal(err)
+		}
+		a, _ := acl.NewMatcher(nil, nil)
+		rlCfg := limitCfg
+		rlCfg.GlobalPerIPBurst = 1
+		rl := ratelimit.NewRegistry(rlCfg)
+		defer rl.Stop()
+		m := &countingMetrics{}
+		h := NewHandler(reg, a, rl, m, testLogger(), config.Default())
+		first := httptest.NewRecorder()
+		h.ServeHTTP(first, reqTo("/x"))
+		if first.Code != http.StatusBadGateway {
+			t.Fatalf("first got %d, want 502", first.Code)
+		}
+		second := httptest.NewRecorder()
+		h.ServeHTTP(second, reqTo("/x"))
+		if second.Code != http.StatusTooManyRequests {
+			t.Fatalf("second got %d, want 429", second.Code)
+		}
+		if !m.recorded("429") {
+			t.Fatalf("metrik status 429 tidak tercatat: %v", m.statuses)
+		}
+		if got := m.durationCount(); got != 2 {
+			t.Fatalf("durasi tercatat %d kali, want 2", got)
+		}
+	})
+
+	t.Run("labels empty when tunnel unknown", func(t *testing.T) {
+		reg := tunnel.NewRegistry(true)
+		a, _ := acl.NewMatcher(nil, nil)
+		rl := ratelimit.NewRegistry(limitCfg)
+		defer rl.Stop()
+		m := &labeledCountingMetrics{}
+		rec := httptest.NewRecorder()
+		NewHandler(reg, a, rl, m, testLogger(), config.Default()).ServeHTTP(rec, reqTo("/missing"))
+		if len(m.requestLabels) != 1 || m.requestLabels[0] != [3]string{"", "", "404"} {
+			t.Fatalf("labels = %v, want [[  404]]", m.requestLabels)
+		}
+		if m.durationSamples != 1 {
+			t.Fatalf("durasi berlabel tercatat %d kali, want 1", m.durationSamples)
+		}
+	})
 }
 
 func TestRequestBodyOverLimitReturns413(t *testing.T) {
