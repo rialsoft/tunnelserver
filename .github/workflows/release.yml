@@ -1,0 +1,180 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.output }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            output: tunnelserver-linux-amd64
+          - goos: linux
+            goarch: arm64
+            output: tunnelserver-linux-arm64
+          - goos: windows
+            goarch: amd64
+            output: tunnelserver-windows-amd64.exe
+          - goos: darwin
+            goarch: amd64
+            output: tunnelserver-darwin-amd64
+          - goos: darwin
+            goarch: arm64
+            output: tunnelserver-darwin-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "VERSION=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_ENV"
+            echo "VERSION_TAG=${GITHUB_REF#refs/tags/}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=dev" >> "$GITHUB_ENV"
+            echo "VERSION_TAG=dev" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p dist
+          go build -trimpath \
+            -ldflags "-s -w -X main.version=${VERSION}" \
+            -o "dist/${{ matrix.output }}" \
+            ./cmd/tunnelserver
+
+      - name: Verify binary exists
+        run: |
+          if [ ! -s "dist/${{ matrix.output }}" ]; then
+            echo "ERROR: dist/${{ matrix.output }} tidak ditemukan atau kosong"
+            exit 1
+          fi
+          ls -lh "dist/${{ matrix.output }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnelserver-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/${{ matrix.output }}
+          retention-days: 7
+
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set version
+        run: |
+          echo "VERSION_TAG=${GITHUB_REF#refs/tags/}" >> "$GITHUB_ENV"
+          echo "VERSION_STR=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_ENV"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: tunnelserver-*
+          merge-multiple: true
+
+      - name: Prepare release assets and checksums
+        run: |
+          mkdir -p release
+          find release-assets -type f -exec cp {} release/ \;
+          cd release
+          sha256sum * > checksums.txt
+          echo "Release assets:"
+          ls -lh
+
+      - name: Extract changelog for this version
+        run: |
+          VERSION="${{ env.VERSION_STR }}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="$VERSION" '
+              BEGIN { found=0; }
+              $0 ~ "^## \\["ver"\\]" { found=1; next; }
+              found && $0 ~ "^## \\[" { exit; }
+              found { print; }
+            ' CHANGELOG.md > changelog-extract.md
+          else
+            : > changelog-extract.md
+          fi
+          echo "--- Extracted changelog ---"
+          cat changelog-extract.md
+
+      - name: Generate release notes
+        run: |
+          cat > release-notes.md << 'ENDOFFILE'
+          ## tunnelserver ${{ env.VERSION_TAG }}
+
+          ### Download
+
+          | Platform | File |
+          |----------|------|
+          | Linux (amd64) | `tunnelserver-linux-amd64` |
+          | Linux (arm64) | `tunnelserver-linux-arm64` |
+          | Windows (amd64) | `tunnelserver-windows-amd64.exe` |
+          | macOS (Intel) | `tunnelserver-darwin-amd64` |
+          | macOS (Apple Silicon) | `tunnelserver-darwin-arm64` |
+
+          Verifikasi dengan `sha256sum -c checksums.txt` (Linux/macOS) atau `certutil -hashfile <file> SHA256` (Windows).
+
+          ---
+
+          ENDOFFILE
+
+          if [ -s changelog-extract.md ]; then
+            cat changelog-extract.md >> release-notes.md
+          else
+            echo "> _No changelog entry found for ${{ env.VERSION_TAG }}_" >> release-notes.md
+          fi
+
+          echo "---" >> release-notes.md
+          echo "" >> release-notes.md
+          echo "Generated automatically by GitHub Actions." >> release-notes.md
+
+          echo "--- Final release notes ---"
+          cat release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v1
+        with:
+          name: ${{ env.VERSION_TAG }}
+          tag_name: ${{ env.VERSION_TAG }}
+          body_path: release-notes.md
+          files: release/*
+          draft: true
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

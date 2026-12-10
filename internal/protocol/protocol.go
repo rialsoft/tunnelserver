@@ -19,9 +19,9 @@ const (
 	Version              = 1
 	Subprotocol          = "aitunnel.1"
 	ControlPath          = "/_aitunnel/connect"
-	MaxControlFrameBytes = 1 << 20  // 1 MiB
+	MaxControlFrameBytes = 1 << 20   // 1 MiB
 	MaxChunkBytes        = 256 << 10 // 256 KiB
-	IDBytes              = 8        // uint64, big-endian
+	IDBytes              = 8         // uint64, big-endian
 )
 
 const (
