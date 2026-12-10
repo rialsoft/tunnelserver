@@ -32,6 +32,28 @@ const (
 	registrationTO = 15 * time.Second
 )
 
+// e2eHTTPClient is shared by readiness probes and doGet so neither can hang
+// past the test's own timeout when a listener accepts but never responds.
+var e2eHTTPClient = &http.Client{Timeout: 2 * time.Second}
+
+// probeReady reports whether target answers 200 within the client's timeout.
+func probeReady(target, token string) bool {
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		return false
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := e2eHTTPClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 // lockedBuffer collects child process output without racing its writer.
 type lockedBuffer struct {
 	mu  sync.Mutex
@@ -150,30 +172,53 @@ func testEnv(home string) []string {
 	return append(env, "HOME="+home)
 }
 
-func startProcess(t *testing.T, cmd *exec.Cmd, logs *lockedBuffer) {
+// child is a started process whose exit is observable without consuming the
+// Wait result, so a failed start attempt can be detected and stopped.
+type child struct {
+	cmd      *exec.Cmd
+	logs     *lockedBuffer
+	exited   chan struct{}
+	stopOnce sync.Once
+}
+
+func startProcess(t *testing.T, cmd *exec.Cmd, logs *lockedBuffer) *child {
 	t.Helper()
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start %s: %v", filepath.Base(cmd.Path), err)
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Signal(os.Interrupt)
+	c := &child{cmd: cmd, logs: logs, exited: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(c.exited)
+	}()
+	t.Cleanup(func() { c.stop(t) })
+	return c
+}
+
+func (c *child) hasExited() bool {
+	select {
+	case <-c.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *child) stop(t *testing.T) {
+	c.stopOnce.Do(func() {
+		if !c.hasExited() && c.cmd.Process != nil {
+			_ = c.cmd.Process.Signal(os.Interrupt)
 		}
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
 		select {
-		case <-done:
+		case <-c.exited:
 		case <-time.After(3 * time.Second):
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
+			if c.cmd.Process != nil {
+				_ = c.cmd.Process.Kill()
 			}
-			<-done
+			<-c.exited
 		}
 		if t.Failed() {
-			t.Logf("%s output:\n%s", filepath.Base(cmd.Path), logs.String())
+			t.Logf("%s output:\n%s", filepath.Base(c.cmd.Path), c.logs.String())
 		}
 	})
 }
@@ -203,12 +248,8 @@ type serverInstance struct {
 
 // writeServerConfig stores a YAML config with token hashes only: no raw token
 // is ever written to disk.
-func writeServerConfig(t *testing.T, dir string, opts serverOpts) (string, int, int) {
+func writeServerConfig(t *testing.T, dir string, opts serverOpts, publicPort, adminPort int) string {
 	t.Helper()
-	publicPort, adminPort := freePort(t), freePort(t)
-	if publicPort == adminPort {
-		adminPort = freePort(t)
-	}
 	blacklist := " []"
 	if len(opts.blacklist) > 0 {
 		blacklist = ""
@@ -250,57 +291,98 @@ stream_idle_timeout: 120s
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		t.Fatalf("write server config: %v", err)
 	}
-	return path, publicPort, adminPort
+	return path
+}
+
+// waitReady polls both listeners with bounded probes and notices an early
+// process exit (for example a bind conflict) instead of waiting for the test.
+func waitReady(inst *serverInstance, child *child) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if child.hasExited() {
+			return fmt.Errorf("server exited during startup: %s", inst.logs.String())
+		}
+		if probeReady(inst.publicURL+"/metrics", "") &&
+			probeReady(inst.adminURL+"/api/status", inst.adminToken) {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for listeners: %s", inst.logs.String())
+}
+
+func freshPortPair(t *testing.T) (int, int) {
+	t.Helper()
+	public, admin := freePort(t), freePort(t)
+	for public == admin {
+		admin = freePort(t)
+	}
+	return public, admin
 }
 
 // startServer launches one server binary and waits for both listeners.
 func startServer(t *testing.T, serverBin, home string, opts serverOpts) *serverInstance {
 	t.Helper()
-	path, publicPort, adminPort := writeServerConfig(t, t.TempDir(), opts)
-	inst := &serverInstance{
-		publicURL:  fmt.Sprintf("http://127.0.0.1:%d", publicPort),
-		adminURL:   fmt.Sprintf("http://127.0.0.1:%d", adminPort),
-		token:      e2eToken,
-		adminToken: e2eAdminToken,
-		logs:       &lockedBuffer{},
-	}
-	cmd := exec.Command(serverBin, "-config", path)
-	cmd.Env = testEnv(home)
-	cmd.Stdout, cmd.Stderr = inst.logs, inst.logs
-	startProcess(t, cmd, inst.logs)
-	waitFor(t, 10*time.Second, "server listeners", func() bool {
-		for _, target := range []string{inst.publicURL + "/metrics", inst.adminURL + "/api/status"} {
-			req, err := http.NewRequest(http.MethodGet, target, nil)
-			if err != nil {
-				return false
-			}
-			req.Header.Set("Authorization", "Bearer "+inst.adminToken)
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				return false
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				return false
-			}
-		}
-		return true
+	return startServerWithPicker(t, serverBin, home, opts, func() (int, int) {
+		return freshPortPair(t)
 	})
-	return inst
+}
+
+// startServerWithPicker is startServer with an injectable port pair so tests
+// can simulate a bind conflict. A claimed port is retried with fresh ports
+// instead of failing after the bind/release race of freePort.
+func startServerWithPicker(t *testing.T, serverBin, home string, opts serverOpts, pick func() (int, int)) *serverInstance {
+	t.Helper()
+	const attempts = 5
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		publicPort, adminPort := pick()
+		if publicPort == adminPort {
+			lastErr = fmt.Errorf("port picker returned the same port twice: %d", publicPort)
+			continue
+		}
+		path := writeServerConfig(t, t.TempDir(), opts, publicPort, adminPort)
+		inst := &serverInstance{
+			publicURL:  fmt.Sprintf("http://127.0.0.1:%d", publicPort),
+			adminURL:   fmt.Sprintf("http://127.0.0.1:%d", adminPort),
+			token:      e2eToken,
+			adminToken: e2eAdminToken,
+			logs:       &lockedBuffer{},
+		}
+		cmd := exec.Command(serverBin, "-config", path)
+		cmd.Env = testEnv(home)
+		cmd.Stdout, cmd.Stderr = inst.logs, inst.logs
+		proc := startProcess(t, cmd, inst.logs)
+		lastErr = waitReady(inst, proc)
+		if lastErr == nil {
+			return inst
+		}
+		proc.stop(t)
+		logs := inst.logs.String()
+		if !strings.Contains(logs, "address already in use") || attempt == attempts {
+			t.Fatalf("start server on ports %d/%d (attempt %d): %v\n%s",
+				publicPort, adminPort, attempt, lastErr, logs)
+		}
+		t.Logf("port conflict on attempt %d (%d/%d); retrying: %v",
+			attempt, publicPort, adminPort, lastErr)
+	}
+	t.Fatalf("server did not start after %d attempts: %v", attempts, lastErr)
+	return nil
 }
 
 // doGet performs an authenticated-or-public GET and reports the raw response.
 func doGet(t *testing.T, url, token string) (int, http.Header, []byte) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		t.Fatalf("new GET %s: %v", url, err)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := e2eHTTPClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
@@ -494,4 +576,74 @@ func TestEndToEndTunnel(t *testing.T) {
 			t.Fatal("429 response has no Retry-After header")
 		}
 	})
+}
+
+// TestProbeReadyBounded fails if a readiness probe waits forever on a
+// listener that accepts connections but never writes a response.
+func TestProbeReadyBounded(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var mu sync.Mutex
+	var conns []net.Conn
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+	}()
+
+	start := time.Now()
+	if probeReady("http://"+ln.Addr().String()+"/metrics", "") {
+		t.Fatal("silent listener was reported ready")
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Fatalf("probe took %s, want at most 4s", elapsed)
+	}
+}
+
+// TestServerStartRetriesBindConflict fails if a claimed public port makes
+// server startup give up instead of retrying with a fresh port pair.
+func TestServerStartRetriesBindConflict(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0700); err != nil {
+		t.Fatalf("create home: %v", err)
+	}
+	serverBin := buildBinary(t, serverRoot(t), filepath.Join(tmp, "tunnelserver"))
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on conflict port: %v", err)
+	}
+	defer occupied.Close()
+	conflictPort := occupied.Addr().(*net.TCPAddr).Port
+
+	calls := 0
+	inst := startServerWithPicker(t, serverBin, home, defaultServerOpts(), func() (int, int) {
+		calls++
+		if calls == 1 {
+			return conflictPort, freePort(t)
+		}
+		return freshPortPair(t)
+	})
+	if calls < 2 {
+		t.Fatalf("bind conflict was not retried: port picker called %d time(s)", calls)
+	}
+	if !probeReady(inst.adminURL+"/api/status", inst.adminToken) {
+		t.Fatalf("server on retry ports did not become ready: %s", inst.logs.String())
+	}
 }
