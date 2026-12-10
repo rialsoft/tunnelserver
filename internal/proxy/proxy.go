@@ -29,9 +29,15 @@ type Metrics interface {
 	IncBlocked(reason string)
 }
 
-// labeledMetrics is implemented by the concrete Prometheus-backed Metrics.
+// Optional richer interfaces implemented by the Prometheus-backed Metrics.
 type labeledMetrics interface {
 	IncRequestWithLabels(tunnelID, route, status string)
+}
+type labeledDuration interface {
+	ObserveDurationWithLabels(tunnelID, route string, d time.Duration)
+}
+type labeledBytes interface {
+	AddBytesWithLabels(tunnelID, dir string, n int64)
 }
 
 type handler struct {
@@ -170,12 +176,25 @@ func finish(h *handler, s *tunnel.Session, route protocol.RouteSpec, status int,
 	} else {
 		h.m.IncRequest(code)
 	}
-	h.m.ObserveDuration(time.Since(started))
+	elapsed := time.Since(started)
+	if lm, ok := h.m.(labeledDuration); ok {
+		lm.ObserveDurationWithLabels(s.ID, route.Prefix, elapsed)
+	} else {
+		h.m.ObserveDuration(elapsed)
+	}
 	if reqBytes > 0 {
-		h.m.AddBytes("request", reqBytes)
+		if lb, ok := h.m.(labeledBytes); ok {
+			lb.AddBytesWithLabels(s.ID, "request", reqBytes)
+		} else {
+			h.m.AddBytes("request", reqBytes)
+		}
 	}
 	if respBytes > 0 {
-		h.m.AddBytes("response", respBytes)
+		if lb, ok := h.m.(labeledBytes); ok {
+			lb.AddBytesWithLabels(s.ID, "response", respBytes)
+		} else {
+			h.m.AddBytes("response", respBytes)
+		}
 	}
 }
 
