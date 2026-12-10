@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -281,6 +282,55 @@ func TestErrorMapping(t *testing.T) {
 			t.Fatalf("got %d", rec.Code)
 		}
 	})
+}
+
+func TestMapRoundTripErrorUsesSentinels(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"stream timeout", fmt.Errorf("wrapped: %w", tunnel.ErrStreamTimeout), http.StatusGatewayTimeout},
+		{"deadline exceeded", context.DeadlineExceeded, http.StatusGatewayTimeout},
+		{"max streams", fmt.Errorf("wrapped: %w", tunnel.ErrMaxStreams), http.StatusServiceUnavailable},
+		{"stream failure", tunnel.ErrStreamFailed, http.StatusBadGateway},
+		{"session closed", tunnel.ErrSessionClosed, http.StatusBadGateway},
+		{"peer message mentions timeout", &tunnel.StreamError{Message: "idle timeout"}, http.StatusBadGateway},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mapRoundTripError(tt.err); got != tt.want {
+				t.Fatalf("got %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestStreamErrorMessageDoesNotMapToTimeout verifies that a client-reported
+// stream error maps to 502 even when its free-form message contains words that
+// describe a genuine timeout.
+func TestStreamErrorMessageDoesNotMapToTimeout(t *testing.T) {
+	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+		m, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeStreamError,
+			ID: m.ID, Message: "idle timeout while reading upstream",
+		})
+	})
+	defer cleanup()
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	rec := httptest.NewRecorder()
+	newHandler(reg, a, rl, config.Default()).ServeHTTP(rec, reqTo("/x"))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("got %d, want 502", rec.Code)
+	}
 }
 
 // TestOfflineSessionReturnsBadGateway memakai sesi yang memang sudah offline

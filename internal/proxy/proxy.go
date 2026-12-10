@@ -255,15 +255,17 @@ func finish(h *handler, s *tunnel.Session, route protocol.RouteSpec, status int,
 	}
 }
 
+// mapRoundTripError classifies failures by their sentinel errors. Message text
+// is peer-controlled for stream errors, so it must never select a status code.
 func mapRoundTripError(err error) int {
-	msg := strings.ToLower(err.Error())
-	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout") || strings.Contains(msg, "idle") {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, tunnel.ErrStreamTimeout):
 		return http.StatusGatewayTimeout
-	}
-	if strings.Contains(msg, "max streams") {
+	case errors.Is(err, tunnel.ErrMaxStreams):
 		return http.StatusServiceUnavailable
+	default:
+		return http.StatusBadGateway
 	}
-	return http.StatusBadGateway
 }
 
 func sanitizeRequestHeaders(r *http.Request, ip net.IP, sessionID string, trustProxy bool, derivedScheme string) http.Header {

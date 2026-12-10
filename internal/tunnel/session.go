@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,30 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/rialsoft/tunnelserver/internal/protocol"
 )
+
+// Error sentinels classify tunnel failures for callers (for example the HTTP
+// proxy) without inspecting error message text.
+var (
+	ErrStreamFailed  = errors.New("stream failed")
+	ErrStreamTimeout = errors.New("stream timeout")
+	ErrSessionClosed = errors.New("session closed")
+	ErrMaxStreams    = errors.New("max streams reached")
+)
+
+// taggedError attaches a sentinel to an error while leaving its user-visible
+// message untouched. Both the original error and the sentinel stay in the
+// error chain, so errors.Is and errors.As work as usual.
+type taggedError struct {
+	cause    error
+	sentinel error
+}
+
+func (e *taggedError) Error() string   { return e.cause.Error() }
+func (e *taggedError) Unwrap() []error { return []error{e.cause, e.sentinel} }
+
+func tagged(sentinel, cause error) error {
+	return &taggedError{cause: cause, sentinel: sentinel}
+}
 
 // Run drives the client WebSocket until it closes, the context is cancelled,
 // or a protocol error occurs. It owns the single reader and writer goroutines.
@@ -123,7 +148,7 @@ func (s *Session) handleFrame(ctx context.Context, mt int, b []byte) error {
 			if m.Status < 100 || m.Status > 999 {
 				// net/http panics on WriteHeader with an out-of-range code;
 				// turn a broken peer response into a stream error instead.
-				if err := s.finishStart(ctx, m.ID, streamStart{err: fmt.Errorf("invalid response status %d", m.Status)}); err != nil {
+				if err := s.finishStart(ctx, m.ID, streamStart{err: tagged(ErrStreamFailed, fmt.Errorf("invalid response status %d", m.Status))}); err != nil {
 					return err
 				}
 			} else if err := s.finishStart(ctx, m.ID, streamStart{status: m.Status, header: m.Headers}); err != nil {
@@ -134,9 +159,9 @@ func (s *Session) handleFrame(ctx context.Context, mt int, b []byte) error {
 				return err
 			}
 		case protocol.TypeError:
-			return fmt.Errorf("client error %s: %s", m.Code, m.Message)
+			return tagged(ErrSessionClosed, fmt.Errorf("client error %s: %s", m.Code, m.Message))
 		case protocol.TypeClose:
-			return fmt.Errorf("client closed session: %s", m.Message)
+			return tagged(ErrSessionClosed, fmt.Errorf("client closed session: %s", m.Message))
 		}
 	case websocket.BinaryMessage:
 		id, payload, err := protocol.DecodeChunk(b)
@@ -167,6 +192,12 @@ type StreamError struct {
 func (e *StreamError) Error() string {
 	return "stream error from client: " + e.Message
 }
+
+// Unwrap classifies client stream errors as stream failures. The peer's
+// message is free-form and must not decide the HTTP status: a stream error
+// whose Message mentions "timeout" is still a stream failure, not a genuine
+// tunnel timeout.
+func (e *StreamError) Unwrap() error { return ErrStreamFailed }
 
 func (s *Session) deliveryTimeout() time.Duration {
 	if s.DeliveryTimeout > 0 {
@@ -201,7 +232,7 @@ func (s *Session) finishStart(ctx context.Context, id uint64, res streamStart) e
 			}
 			return nil
 		}
-		err := fmt.Errorf("duplicate response_start for stream %d", id)
+		err := tagged(ErrSessionClosed, fmt.Errorf("duplicate response_start for stream %d", id))
 		s.logger().Warn("protocol error; closing session", "session", s.ID, "error", err)
 		_ = s.stop(err)
 		return err
@@ -216,7 +247,7 @@ func (s *Session) finishStart(ctx context.Context, id uint64, res streamStart) e
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		err := fmt.Errorf("timed out delivering response_start for stream %d", id)
+		err := tagged(ErrStreamTimeout, fmt.Errorf("timed out delivering response_start for stream %d", id))
 		s.logger().Warn("stream backpressure timeout; closing session",
 			"session", s.ID, "stream", id, "timeout", s.deliveryTimeout(), "error", err)
 		_ = s.stop(err)
@@ -244,7 +275,7 @@ func (s *Session) deliver(ctx context.Context, id uint64, payload []byte) error 
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		err := fmt.Errorf("timed out delivering body chunk for stream %d", id)
+		err := tagged(ErrStreamTimeout, fmt.Errorf("timed out delivering body chunk for stream %d", id))
 		s.logger().Warn("stream backpressure timeout; closing session",
 			"session", s.ID, "stream", id, "timeout", s.deliveryTimeout(), "error", err)
 		_ = s.stop(err)
@@ -264,7 +295,7 @@ func (s *Session) err() error {
 	if s.closeErr != nil {
 		return s.closeErr
 	}
-	return fmt.Errorf("session closed")
+	return tagged(ErrSessionClosed, fmt.Errorf("session closed"))
 }
 
 func (s *Session) stop(cause error) error {
@@ -275,7 +306,7 @@ func (s *Session) stop(cause error) error {
 			s.closeErr = cause
 		}
 		if s.closeErr == nil {
-			s.closeErr = fmt.Errorf("session closed")
+			s.closeErr = tagged(ErrSessionClosed, fmt.Errorf("session closed"))
 		}
 		err := s.closeErr
 		s.online = false
@@ -336,7 +367,7 @@ func (s *Session) RoundTrip(ctx context.Context, req protocol.Message, body io.R
 	}
 	if s.MaxStreams < 1 || len(s.streams) >= s.MaxStreams {
 		s.mu.Unlock()
-		return 0, nil, nil, fmt.Errorf("max streams reached (%d)", s.MaxStreams)
+		return 0, nil, nil, tagged(ErrMaxStreams, fmt.Errorf("max streams reached (%d)", s.MaxStreams))
 	}
 	s.streams[id] = st
 	s.mu.Unlock()
@@ -389,7 +420,7 @@ func (s *Session) RoundTrip(ctx context.Context, req protocol.Message, body io.R
 		return 0, nil, nil, s.err()
 	case <-timer.C:
 		s.removeStream(id)
-		return 0, nil, nil, fmt.Errorf("stream start timeout")
+		return 0, nil, nil, tagged(ErrStreamTimeout, fmt.Errorf("stream start timeout"))
 	}
 }
 
@@ -492,7 +523,7 @@ func (b *streamBody) Read(p []byte) (int, error) {
 		}
 		return 0, io.ErrClosedPipe
 	case <-timer.C:
-		return 0, fmt.Errorf("stream read timeout")
+		return 0, tagged(ErrStreamTimeout, fmt.Errorf("stream read timeout"))
 	}
 }
 
