@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,10 +23,10 @@ import (
 
 type stubMetrics struct{}
 
-func (stubMetrics) IncRequest(string)                {}
-func (stubMetrics) ObserveDuration(time.Duration)    {}
-func (stubMetrics) AddBytes(string, int64)           {}
-func (stubMetrics) IncBlocked(string)                {}
+func (stubMetrics) IncRequest(string)             {}
+func (stubMetrics) ObserveDuration(time.Duration) {}
+func (stubMetrics) AddBytes(string, int64)        {}
+func (stubMetrics) IncBlocked(string)             {}
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -92,9 +94,9 @@ type timedRecorder struct {
 func newTimedRecorder() *timedRecorder {
 	return &timedRecorder{header: make(http.Header), first: make(chan struct{})}
 }
-func (r *timedRecorder) Header() http.Header         { return r.header }
-func (r *timedRecorder) WriteHeader(code int)        { r.code = code }
-func (r *timedRecorder) Flush()                      {}
+func (r *timedRecorder) Header() http.Header  { return r.header }
+func (r *timedRecorder) WriteHeader(code int) { r.code = code }
+func (r *timedRecorder) Flush()               {}
 func (r *timedRecorder) Write(b []byte) (int, error) {
 	r.once.Do(func() { close(r.first) })
 	return len(b), nil
@@ -281,6 +283,175 @@ func TestErrorMapping(t *testing.T) {
 	})
 }
 
+func TestProxyAbortsOnMidStreamErrorAndCountsIt(t *testing.T) {
+	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/sse", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+		m, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart,
+			ID: m.ID, Status: 200, Headers: http.Header{"Content-Type": []string{"text/event-stream"}},
+		})
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, []byte("data: partial\n\n")))
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeStreamError,
+			ID: m.ID, Message: "upstream died",
+		})
+		// Keep the socket alive: a lost stream_error would hang the body
+		// read until the idle timeout instead of aborting promptly.
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	defer cleanup()
+	s.IdleTimeout = 3 * time.Second
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	m := &countingMetrics{}
+	rec := newTimedRecorder()
+	done := make(chan struct{})
+	go func() {
+		NewHandler(reg, a, rl, m, testLogger(), config.Default()).ServeHTTP(rec, reqTo("/sse/events"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("proxy tidak berhenti setelah stream_error di tengah response")
+	}
+	if got := m.streamErrors.Load(); got != 1 {
+		t.Fatalf("aitunnel_stream_errors_total = %d, want 1", got)
+	}
+}
+
+type countingMetrics struct {
+	stubMetrics
+	streamErrors atomic.Int64
+	mu           sync.Mutex
+	statuses     []string
+}
+
+func (m *countingMetrics) IncStreamErrors() { m.streamErrors.Add(1) }
+
+func (m *countingMetrics) IncRequest(status string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.statuses = append(m.statuses, status)
+}
+
+func (m *countingMetrics) recorded(status string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.statuses {
+		if s == status {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRequestBodyOverLimitReturns413(t *testing.T) {
+	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+		for {
+			_, b, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			id, payload, err := protocol.DecodeChunk(b)
+			if err != nil || len(payload) != 0 {
+				continue
+			}
+			respondOK(ws, id, "ok")
+			return
+		}
+	})
+	defer cleanup()
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	cfg := config.Default()
+	cfg.Limits.MaxRequestBodyBytes = 16
+	r := reqTo("/x")
+	r.Method = http.MethodPost
+	r.Body = io.NopCloser(bytes.NewReader(bytes.Repeat([]byte("a"), 64)))
+	r.ContentLength = 64
+	rec := httptest.NewRecorder()
+	newHandler(reg, a, rl, cfg).ServeHTTP(rec, r)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("body melebihi batas harus 413, got %d", rec.Code)
+	}
+}
+
+func TestResponseBodyOverLimitRecordsFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantStatus string
+	}{
+		{"over limit", strings.Repeat("x", 64), "502"},
+		{"exact limit", strings.Repeat("x", 16), "200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+				m, err := protocol.ReadControl(ws)
+				if err != nil {
+					return
+				}
+				respondOK(ws, m.ID, tc.body)
+			})
+			defer cleanup()
+			reg := tunnel.NewRegistry(true)
+			reg.Add(s)
+			a, _ := acl.NewMatcher(nil, nil)
+			rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+			defer rl.Stop()
+			cfg := config.Default()
+			cfg.Limits.MaxResponseBodyBytes = 16
+			m := &countingMetrics{}
+			rec := httptest.NewRecorder()
+			NewHandler(reg, a, rl, m, testLogger(), cfg).ServeHTTP(rec, reqTo("/x"))
+			if len(rec.Body.String()) > 16 {
+				t.Fatalf("body melebihi batas ditulis: %d bytes", rec.Body.Len())
+			}
+			if !m.recorded(tc.wantStatus) {
+				t.Fatalf("metrik status %q tidak tercatat: %v", tc.wantStatus, m.statuses)
+			}
+		})
+	}
+}
+
+func TestInvalidResponseStatusReturnsBadGateway(t *testing.T) {
+	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+		m, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart,
+			ID: m.ID, Status: 0, Headers: http.Header{},
+		})
+	})
+	defer cleanup()
+	reg := tunnel.NewRegistry(true)
+	reg.Add(s)
+	a, _ := acl.NewMatcher(nil, nil)
+	rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+	defer rl.Stop()
+	rec := httptest.NewRecorder()
+	newHandler(reg, a, rl, config.Default()).ServeHTTP(rec, reqTo("/x"))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status 0 harus menghasilkan 502, got %d", rec.Code)
+	}
+}
+
 func TestHopByHopHeadersStripped(t *testing.T) {
 	seen := make(chan protocol.Message, 1)
 	s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
@@ -345,6 +516,56 @@ func TestHopByHopHeadersStripped(t *testing.T) {
 	}
 }
 
+func TestForwardedProtoOnlyFromTrustedPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		trusted  []string
+		baseURL  string
+		incoming string
+		want     string
+	}{
+		{"untrusted peer cannot spoof https", nil, "http://localhost:8080", "https", "http"},
+		{"trusted proxy proto honored", []string{"198.51.100.0/24"}, "http://localhost:8080", "https", "https"},
+		{"derived from https base url", nil, "https://tunnel.example.com", "http", "https"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(chan string, 1)
+			s, cleanup := newSession(t, []protocol.RouteSpec{{Prefix: "/x", Target: "http://127.0.0.1:1"}}, func(ws *websocket.Conn) {
+				m, err := protocol.ReadControl(ws)
+				if err != nil {
+					return
+				}
+				seen <- m.Headers.Get("X-Forwarded-Proto")
+				respondOK(ws, m.ID, "ok")
+			})
+			defer cleanup()
+			reg := tunnel.NewRegistry(true)
+			reg.Add(s)
+			a, _ := acl.NewMatcher(nil, nil)
+			rl := ratelimit.NewRegistry(config.RateLimitConfig{GlobalPerIPRate: 100, GlobalPerIPBurst: 100, PerTunnelRate: 100, PerTunnelBurst: 100})
+			defer rl.Stop()
+			cfg := config.Default()
+			cfg.TrustedProxies = tc.trusted
+			cfg.BaseURL = tc.baseURL
+			r := reqTo("/x")
+			r.Header.Set("X-Forwarded-Proto", tc.incoming)
+			rec := httptest.NewRecorder()
+			newHandler(reg, a, rl, cfg).ServeHTTP(rec, r)
+			if rec.Code != 200 {
+				t.Fatalf("got %d", rec.Code)
+			}
+			select {
+			case got := <-seen:
+				if got != tc.want {
+					t.Fatalf("X-Forwarded-Proto = %q, want %q", got, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("request tidak diterima client")
+			}
+		})
+	}
+}
+
 func TestIngressRouteMatching(t *testing.T) {
 	seen := make(chan string, 2)
 	script := func(name string) func(*websocket.Conn) {
@@ -405,9 +626,9 @@ func TestResponseHeadersSanitized(t *testing.T) {
 		protocol.WriteControl(ws, protocol.Message{
 			V: protocol.Version, Type: protocol.TypeResponseStart, ID: m.ID, Status: 201,
 			Headers: http.Header{
-				"Content-Type":  []string{"text/plain"},
+				"Content-Type":   []string{"text/plain"},
 				"Content-Length": []string{"99"},
-				"Connection":    []string{"keep-alive"},
+				"Connection":     []string{"keep-alive"},
 			},
 		})
 		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, []byte("ok")))

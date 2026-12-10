@@ -1,20 +1,102 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/rialsoft/tunnelserver/internal/auth"
 	"github.com/rialsoft/tunnelserver/internal/config"
 	"github.com/rialsoft/tunnelserver/internal/metrics"
+	"github.com/rialsoft/tunnelserver/internal/protocol"
 	"github.com/rialsoft/tunnelserver/internal/server"
 	"github.com/rialsoft/tunnelserver/internal/tunnel"
 )
 
 const testHash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+func TestHandleWSSetsControlReadLimit(t *testing.T) {
+	const token = "client-token"
+	hash := auth.HashToken(token, []byte("0123456789abcdef"))
+	store, err := auth.NewStore([]string{hash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	a := &api{
+		cfg: cfg, clientStore: store, m: metrics.New(),
+		reg:    tunnel.NewRegistry(true),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ctx:    context.Background(),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(a.handleWS))
+	defer srv.Close()
+
+	header := http.Header{}
+	header.Set("Authorization", "Bearer "+token)
+	header.Set("Sec-WebSocket-Protocol", protocol.Subprotocol)
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+protocol.ControlPath, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+
+	// Write an oversized frame incrementally. Gorilla rejects it at the
+	// socket reader with close code 1009; without a read limit the handler
+	// would buffer it and reply with its own "bad_request" error frame.
+	size := protocol.MaxControlFrameBytes + protocol.IDBytes + (1 << 20)
+	writeErr := make(chan error, 1)
+	go func() {
+		w, err := ws.NextWriter(websocket.TextMessage)
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		chunk := bytes.Repeat([]byte("x"), 32<<10)
+		for sent := 0; sent < size; {
+			n := len(chunk)
+			if size-sent < n {
+				n = size - sent
+			}
+			if _, err := w.Write(chunk[:n]); err != nil {
+				_ = w.Close()
+				writeErr <- err
+				return
+			}
+			sent += n
+		}
+		writeErr <- w.Close()
+	}()
+	select {
+	case <-writeErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("oversized frame write hung")
+	}
+
+	_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		_, _, err := ws.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var closeErr *websocket.CloseError
+		if errors.As(err, &closeErr) && closeErr.Code == websocket.CloseMessageTooBig {
+			return
+		}
+		t.Fatalf("expected websocket close 1009 for oversized frame, got %v", err)
+	}
+}
 
 func TestBuildAndConfigSmoke(t *testing.T) {
 	t.Setenv("AITUNNEL_TOKEN_HASHES", testHash)
@@ -32,7 +114,7 @@ func TestBuildAndConfigSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = server.NewHandler(tunnel.NewRegistry(true), metrics.New(), store, store, time.Now())
+	_ = server.NewHandler(tunnel.NewRegistry(true), metrics.New(), store, store, time.Now(), true)
 
 	cwd, err := os.Getwd()
 	if err != nil {

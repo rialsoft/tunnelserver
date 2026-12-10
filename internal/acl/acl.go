@@ -61,30 +61,76 @@ func (m *Matcher) Allowed(ip net.IP) bool {
 	return false
 }
 
-// PublicIP returns the client IP for a request. X-Forwarded-For is trusted
-// only when RemoteAddr falls inside one of the trusted CIDRs.
-func PublicIP(r *http.Request, trusted []*net.IPNet) net.IP {
+// TrustedPeer reports whether the request's TCP peer falls inside one of the
+// trusted proxy CIDRs. Only then may forwarded headers be consulted.
+func TrustedPeer(r *http.Request, trusted []*net.IPNet) bool {
 	if r == nil {
-		return nil
+		return false
 	}
+	remote := remoteIP(r)
+	if remote == nil {
+		return false
+	}
+	for _, n := range trusted {
+		if n != nil && n.Contains(remote) {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteIP(r *http.Request) net.IP {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	remote := net.ParseIP(strings.TrimSpace(host))
+	return net.ParseIP(strings.TrimSpace(host))
+}
+
+// PublicIP returns the client IP for a request. X-Forwarded-For is consulted
+// only when the TCP peer is trusted. The chain is scanned from the RIGHT:
+// reverse proxies append hops (and may append an attacker-supplied value as
+// the leftmost entry), so the client is the rightmost entry that is not
+// itself a trusted proxy. If every entry is trusted, the leftmost one is used.
+func PublicIP(r *http.Request, trusted []*net.IPNet) net.IP {
+	if r == nil {
+		return nil
+	}
+	remote := remoteIP(r)
 	if remote == nil {
 		return nil
 	}
-	for _, n := range trusted {
-		if n != nil && n.Contains(remote) {
-			if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-				first := strings.TrimSpace(strings.Split(xff, ",")[0])
-				if ip := net.ParseIP(first); ip != nil {
-					return ip
-				}
-			}
-			break
+	if !TrustedPeer(r, trusted) {
+		return remote
+	}
+	xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
+	if xff == "" {
+		return remote
+	}
+	chain := make([]net.IP, 0, strings.Count(xff, ",")+2)
+	for _, entry := range strings.Split(xff, ",") {
+		if ip := net.ParseIP(strings.TrimSpace(entry)); ip != nil {
+			chain = append(chain, ip)
 		}
 	}
+	// The TCP peer is the final hop and is known to be trusted.
+	chain = append(chain, remote)
+	for i := len(chain) - 1; i >= 0; i-- {
+		if !contains(chain[i], trusted) {
+			return chain[i]
+		}
+	}
+	if len(chain) > 0 {
+		return chain[0]
+	}
 	return remote
+}
+
+func contains(ip net.IP, cidrs []*net.IPNet) bool {
+	for _, n := range cidrs {
+		if n != nil && n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

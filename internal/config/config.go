@@ -80,22 +80,42 @@ func Default() Config {
 
 // rawConfig uses pointers so that only keys actually present in YAML overwrite
 // the defaults already stored in Config. Durations are decoded as strings.
+// Nested structs also use pointer fields: a partial `limits:` or `rate_limit:`
+// block must not zero the documented defaults of its sibling keys.
 type rawConfig struct {
-	Listen                  *string          `yaml:"listen"`
-	AdminListen             *string          `yaml:"admin_listen"`
-	AdminTokenHash          *string          `yaml:"admin_token_hash"`
-	TokenHashes             *[]string        `yaml:"token_hashes"`
-	BaseURL                 *string          `yaml:"base_url"`
-	AllowedOrigins          *[]string        `yaml:"allowed_origins"`
-	TrustedProxies          *[]string        `yaml:"trusted_proxies"`
-	AllowNonLoopbackTargets *bool            `yaml:"allow_non_loopback_targets"`
-	ACL                     *ACLConfig       `yaml:"acl"`
-	RateLimit               *RateLimitConfig `yaml:"rate_limit"`
-	Limits                  *LimitsConfig    `yaml:"limits"`
-	PingInterval            *string          `yaml:"ping_interval"`
-	PongWait                *string          `yaml:"pong_wait"`
-	StreamIdleTimeout       *string          `yaml:"stream_idle_timeout"`
-	LogLevel                *string          `yaml:"log_level"`
+	Listen                  *string             `yaml:"listen"`
+	AdminListen             *string             `yaml:"admin_listen"`
+	AdminTokenHash          *string             `yaml:"admin_token_hash"`
+	TokenHashes             *[]string           `yaml:"token_hashes"`
+	BaseURL                 *string             `yaml:"base_url"`
+	AllowedOrigins          *[]string           `yaml:"allowed_origins"`
+	TrustedProxies          *[]string           `yaml:"trusted_proxies"`
+	AllowNonLoopbackTargets *bool               `yaml:"allow_non_loopback_targets"`
+	ACL                     *rawACLConfig       `yaml:"acl"`
+	RateLimit               *rawRateLimitConfig `yaml:"rate_limit"`
+	Limits                  *rawLimitsConfig    `yaml:"limits"`
+	PingInterval            *string             `yaml:"ping_interval"`
+	PongWait                *string             `yaml:"pong_wait"`
+	StreamIdleTimeout       *string             `yaml:"stream_idle_timeout"`
+	LogLevel                *string             `yaml:"log_level"`
+}
+
+type rawACLConfig struct {
+	Whitelist *[]string `yaml:"whitelist"`
+	Blacklist *[]string `yaml:"blacklist"`
+}
+
+type rawRateLimitConfig struct {
+	GlobalPerIPRate  *float64 `yaml:"global_per_ip_rate"`
+	GlobalPerIPBurst *int     `yaml:"global_per_ip_burst"`
+	PerTunnelRate    *float64 `yaml:"per_tunnel_rate"`
+	PerTunnelBurst   *int     `yaml:"per_tunnel_burst"`
+}
+
+type rawLimitsConfig struct {
+	MaxRequestBodyBytes  *int64 `yaml:"max_request_body_bytes"`
+	MaxResponseBodyBytes *int64 `yaml:"max_response_body_bytes"`
+	MaxStreams           *int   `yaml:"max_streams"`
 }
 
 // UnmarshalYAML decodes a YAML document on top of the current defaults.
@@ -129,13 +149,37 @@ func (c *Config) UnmarshalYAML(node *yaml.Node) error {
 		c.AllowNonLoopbackTargets = *raw.AllowNonLoopbackTargets
 	}
 	if raw.ACL != nil {
-		c.ACL = *raw.ACL
+		if raw.ACL.Whitelist != nil {
+			c.ACL.Whitelist = *raw.ACL.Whitelist
+		}
+		if raw.ACL.Blacklist != nil {
+			c.ACL.Blacklist = *raw.ACL.Blacklist
+		}
 	}
 	if raw.RateLimit != nil {
-		c.RateLimit = *raw.RateLimit
+		if raw.RateLimit.GlobalPerIPRate != nil {
+			c.RateLimit.GlobalPerIPRate = *raw.RateLimit.GlobalPerIPRate
+		}
+		if raw.RateLimit.GlobalPerIPBurst != nil {
+			c.RateLimit.GlobalPerIPBurst = *raw.RateLimit.GlobalPerIPBurst
+		}
+		if raw.RateLimit.PerTunnelRate != nil {
+			c.RateLimit.PerTunnelRate = *raw.RateLimit.PerTunnelRate
+		}
+		if raw.RateLimit.PerTunnelBurst != nil {
+			c.RateLimit.PerTunnelBurst = *raw.RateLimit.PerTunnelBurst
+		}
 	}
 	if raw.Limits != nil {
-		c.Limits = *raw.Limits
+		if raw.Limits.MaxRequestBodyBytes != nil {
+			c.Limits.MaxRequestBodyBytes = *raw.Limits.MaxRequestBodyBytes
+		}
+		if raw.Limits.MaxResponseBodyBytes != nil {
+			c.Limits.MaxResponseBodyBytes = *raw.Limits.MaxResponseBodyBytes
+		}
+		if raw.Limits.MaxStreams != nil {
+			c.Limits.MaxStreams = *raw.Limits.MaxStreams
+		}
 	}
 	if raw.LogLevel != nil {
 		c.LogLevel = *raw.LogLevel
@@ -222,6 +266,15 @@ func (c Config) Validate() error {
 	if c.AdminListen == "" {
 		return fmt.Errorf("admin_listen must not be empty")
 	}
+	host, _, err := net.SplitHostPort(c.AdminListen)
+	if err != nil {
+		return fmt.Errorf("admin_listen must be host:port: %w", err)
+	}
+	if !isLoopbackHost(host) {
+		// An empty host (":9090") binds every interface and would publicly
+		// expose the admin API; it is not an implicit loopback address.
+		return fmt.Errorf("admin_listen must bind to a loopback address (127.0.0.0/8, ::1 or localhost), got %q", host)
+	}
 	if len(c.TokenHashes) == 0 {
 		return fmt.Errorf("at least one token hash is required")
 	}
@@ -254,6 +307,14 @@ func (c Config) Validate() error {
 		return fmt.Errorf("body limits must be positive")
 	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func validateHash(s string) error {

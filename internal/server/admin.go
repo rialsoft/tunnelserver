@@ -12,18 +12,23 @@ import (
 )
 
 type adminHandler struct {
-	reg         *tunnel.Registry
-	m           *metrics.Metrics
-	adminStore  *auth.Store
-	clientStore *auth.Store
-	uptime      time.Time
+	reg               *tunnel.Registry
+	m                 *metrics.Metrics
+	adminStore        *auth.Store
+	clientStore       *auth.Store
+	uptime            time.Time
+	allowClientTokens bool
 }
 
 // NewHandler builds the status/admin API. Admin requests need the admin Bearer
-// token; /api/tunnels/{id}/status additionally accepts the owning client's
-// token when its label matches the session's label.
-func NewHandler(reg *tunnel.Registry, m *metrics.Metrics, adminStore *auth.Store, clientStore *auth.Store, uptime time.Time) http.Handler {
-	h := &adminHandler{reg: reg, m: m, adminStore: adminStore, clientStore: clientStore, uptime: uptime}
+// token. When allowClientTokens is true, /api/tunnels/{id}/status additionally
+// accepts the owning client's token when its label matches the session's
+// label. It must be false for handlers mounted on the admin listener.
+func NewHandler(reg *tunnel.Registry, m *metrics.Metrics, adminStore *auth.Store, clientStore *auth.Store, uptime time.Time, allowClientTokens bool) http.Handler {
+	h := &adminHandler{
+		reg: reg, m: m, adminStore: adminStore, clientStore: clientStore,
+		uptime: uptime, allowClientTokens: allowClientTokens,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/status", h.status)
 	mux.HandleFunc("GET /api/tunnels", h.list)
@@ -37,7 +42,7 @@ func (h *adminHandler) authorize(w http.ResponseWriter, r *http.Request, session
 	if ok, _ := h.adminStore.VerifyBearer(header); ok {
 		return true
 	}
-	if sessionID != "" && h.clientStore != nil {
+	if h.allowClientTokens && sessionID != "" && h.clientStore != nil {
 		if ok, label := h.clientStore.VerifyBearer(header); ok {
 			if s, found := h.reg.Get(sessionID); found && s.TokenLabel == label {
 				return true

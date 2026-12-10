@@ -45,13 +45,15 @@ Requests to `https://tunnel.example.com/ollama/v1/chat` arrive at the client as 
 
 ## Reverse proxy (TLS termination)
 
-The Go process listens on plain HTTP. Terminate TLS in Caddy or Nginx and forward `X-Forwarded-For` only from trusted proxies.
+The Go process listens on plain HTTP. Terminate TLS in Caddy or Nginx. **The reverse proxy must overwrite (not append to) `X-Forwarded-For`**: clients can freely set that header, and a value appended by a proxy such as `$proxy_add_x_forwarded_for` can otherwise spoof the public IP used by ACLs, rate limiting and upstream headers. `trusted_proxies` only controls whether the immediate TCP peer may supply the header at all; the server scans the chain from the right, skipping entries in trusted CIDRs, so proxies must replace the chain with the single real peer IP.
 
 Caddy:
 
 ```caddyfile
 tunnel.example.com {
-    reverse_proxy 127.0.0.1:8080
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Forwarded-For {client_ip}
+    }
 }
 ```
 
@@ -66,21 +68,21 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_buffering off;   # required for SSE
     }
 }
 ```
 
-Configure `trusted_proxies` with the loopback CIDR so `X-Forwarded-For` is honoured; otherwise the TCP peer IP is used.
+Configure `trusted_proxies` with the loopback CIDR so the overwritten `X-Forwarded-For` is honoured; otherwise the TCP peer IP is used. If `trusted_proxies` is empty, no forwarded header is honoured.
 
 ## Status and admin API
 
 On the public listener, a client may read only its own status:
 `GET /api/tunnels/{id}/status` with its Bearer token.
 
-On the loopback admin listener, the admin Bearer token grants:
+On the loopback-only admin listener (the config validator rejects non-loopback `admin_listen`, including `:9090` and `0.0.0.0:9090`), the admin Bearer token grants:
 
 - `GET /api/status` — version, uptime, tunnel and request counts
 - `GET /api/tunnels` — list sessions and routes

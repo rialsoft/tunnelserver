@@ -3,6 +3,7 @@ package tunnel
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,10 +17,12 @@ import (
 
 // stream is one in-flight public request/response pair.
 type stream struct {
-	id    uint64
-	start chan streamStart
-	data  chan []byte
-	last  time.Time
+	id      uint64
+	start   chan streamStart
+	data    chan []byte
+	errs    chan error
+	last    time.Time
+	started bool // guarded by Session.mu: a response_start was already delivered
 }
 
 type streamStart struct {
@@ -46,15 +49,19 @@ type Session struct {
 	PingInterval time.Duration
 	PongWait     time.Duration
 	IdleTimeout  time.Duration
-	WriteWait    time.Duration
+	// DeliveryTimeout bounds how long the single reader waits on one
+	// stream's backpressure before disconnecting the session.
+	DeliveryTimeout time.Duration
+	WriteWait       time.Duration
+	Log             *slog.Logger
 
-	mu       sync.Mutex
-	ws       *websocket.Conn
-	streams  map[uint64]*stream
-	writeCh  chan outFrame
-	closed   chan struct{}
-	closeErr error
-	online   bool
+	mu        sync.Mutex
+	ws        *websocket.Conn
+	streams   map[uint64]*stream
+	writeCh   chan outFrame
+	closed    chan struct{}
+	closeErr  error
+	online    bool
 	closeOnce sync.Once
 }
 
@@ -62,18 +69,20 @@ type Session struct {
 func NewSession(id, tokenLabel string, routes []protocol.RouteSpec, ws *websocket.Conn) *Session {
 	cp := append([]protocol.RouteSpec(nil), routes...)
 	return &Session{
-		ID:           id,
-		TokenLabel:   tokenLabel,
-		Routes:       cp,
-		MaxStreams:   32,
-		PingInterval: 30 * time.Second,
-		PongWait:     60 * time.Second,
-		IdleTimeout:  120 * time.Second,
-		WriteWait:    10 * time.Second,
-		ws:           ws,
-		streams:      make(map[uint64]*stream),
-		writeCh:      make(chan outFrame, 128),
-		closed:       make(chan struct{}),
+		ID:              id,
+		TokenLabel:      tokenLabel,
+		Routes:          cp,
+		MaxStreams:      32,
+		PingInterval:    30 * time.Second,
+		PongWait:        60 * time.Second,
+		IdleTimeout:     120 * time.Second,
+		DeliveryTimeout: 2 * time.Second,
+		WriteWait:       10 * time.Second,
+		Log:             slog.Default(),
+		ws:              ws,
+		streams:         make(map[uint64]*stream),
+		writeCh:         make(chan outFrame, 128),
+		closed:          make(chan struct{}),
 	}
 }
 

@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -174,6 +175,36 @@ func TestSSEStreamIsFlushedPerChunk(t *testing.T) {
 	}
 }
 
+func TestRunEnforcesFrameReadLimit(t *testing.T) {
+	oversized := bytes.Repeat([]byte("x"), protocol.MaxControlFrameBytes+protocol.IDBytes+1)
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		_ = ws.WriteMessage(websocket.TextMessage, oversized)
+	}))
+	defer srv.Close()
+
+	ws, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewSession("s1", "l1", nil, ws)
+	done := make(chan error, 1)
+	go func() { done <- s.Run(context.Background()) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "read limit exceeded") {
+			t.Fatalf("oversized frame must be rejected by the socket read limit, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run tidak berhenti setelah frame besar")
+	}
+}
+
 func TestHeartbeatClosesDeadConnection(t *testing.T) {
 	up := websocket.Upgrader{}
 	release := make(chan struct{})
@@ -235,6 +266,201 @@ func TestMaxStreams(t *testing.T) {
 	_, _, _, err := s.RoundTrip(ctx, requestMsg(1000), nil)
 	if err == nil || !strings.Contains(err.Error(), "max streams") {
 		t.Fatalf("stream ke-33 harus error, got %v", err)
+	}
+}
+
+func TestFloodedStreamDoesNotFreezeOtherStreams(t *testing.T) {
+	started := make(chan struct{})
+	s, cleanup := newWSSession(t, nil, func(ws *websocket.Conn) {
+		one, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		two, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		first, second := one, two
+		if one.ID != 51 {
+			first, second = two, one
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart, ID: first.ID, Status: 200,
+		})
+		<-started
+		// 17 unread chunks exceed the data channel capacity (16). The
+		// reader must not block here until the full idle timeout.
+		for i := 0; i < 17; i++ {
+			if err := ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(first.ID, []byte("x"))); err != nil {
+				return
+			}
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart, ID: second.ID, Status: 200,
+		})
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(second.ID, []byte("payload-B")))
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(second.ID, nil))
+	})
+	defer cleanup()
+	s.IdleTimeout = 5 * time.Second
+	s.DeliveryTimeout = 100 * time.Millisecond
+
+	type result struct {
+		status int
+		err    error
+	}
+	resA := make(chan result, 1)
+	resB := make(chan result, 1)
+	ctx := context.Background()
+	go func() {
+		st, _, _, err := s.RoundTrip(ctx, requestMsg(51), nil)
+		resA <- result{st, err}
+	}()
+	go func() {
+		st, _, _, err := s.RoundTrip(ctx, requestMsg(52), nil)
+		resB <- result{st, err}
+	}()
+	select {
+	case r := <-resA:
+		if r.err != nil || r.status != 200 {
+			t.Fatalf("first stream: %d %v", r.status, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first stream tidak menerima response_start")
+	}
+	close(started)
+	select {
+	case <-resB:
+		// The session may be closed after the backpressure timeout; what
+		// matters is that the reader is not frozen for the idle timeout.
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream kedua menggantung karena reader diblokir stream pertama")
+	}
+}
+
+func TestDuplicateResponseStartDoesNotFreezeSession(t *testing.T) {
+	started := make(chan struct{})
+	s, cleanup := newWSSession(t, nil, func(ws *websocket.Conn) {
+		one, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		two, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		first, second := one, two
+		if one.ID != 61 {
+			first, second = two, one
+		}
+		start := protocol.Message{V: protocol.Version, Type: protocol.TypeResponseStart, ID: first.ID, Status: 200}
+		protocol.WriteControl(ws, start)
+		<-started
+		protocol.WriteControl(ws, start) // duplicate: nobody reads st.start again
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart, ID: second.ID, Status: 200,
+		})
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(second.ID, []byte("payload-B")))
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(second.ID, nil))
+	})
+	defer cleanup()
+	s.IdleTimeout = 5 * time.Second
+	s.DeliveryTimeout = 100 * time.Millisecond
+
+	resA := make(chan error, 1)
+	resB := make(chan error, 1)
+	ctx := context.Background()
+	go func() { _, _, _, err := s.RoundTrip(ctx, requestMsg(61), nil); resA <- err }()
+	go func() { _, _, _, err := s.RoundTrip(ctx, requestMsg(62), nil); resB <- err }()
+	select {
+	case err := <-resA:
+		if err != nil {
+			t.Fatalf("first stream: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first stream tidak menerima response_start")
+	}
+	close(started)
+	select {
+	case <-resB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response_start duplikat memblokir reader sampai idle timeout")
+	}
+}
+
+func TestStreamErrorAfterResponseStartSurfacesFromBody(t *testing.T) {
+	s, cleanup := newWSSession(t, nil, func(ws *websocket.Conn) {
+		m, err := protocol.ReadControl(ws)
+		if err != nil {
+			return
+		}
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeResponseStart,
+			ID: m.ID, Status: 200, Headers: http.Header{},
+		})
+		ws.WriteMessage(websocket.BinaryMessage, protocol.EncodeChunk(m.ID, []byte("partial")))
+		protocol.WriteControl(ws, protocol.Message{
+			V: protocol.Version, Type: protocol.TypeStreamError,
+			ID: m.ID, Message: "upstream failed mid-SSE",
+		})
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	defer cleanup()
+	// The error must arrive promptly; without an error channel the body read
+	// would hang until this idle timeout and the error would be lost.
+	s.IdleTimeout = 3 * time.Second
+	_, _, body, err := s.RoundTrip(context.Background(), requestMsg(41), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			_, err := body.Read(buf)
+			if err != nil {
+				readErr <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-readErr:
+		if err == nil || !strings.Contains(err.Error(), "upstream failed mid-SSE") {
+			t.Fatalf("stream_error tidak diteruskan ke body reader: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("body reader menggantung setelah stream_error")
+	}
+}
+
+func TestInvalidResponseStatusIsRejected(t *testing.T) {
+	for _, status := range []int{0, 99, 1000} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			s, cleanup := newWSSession(t, nil, func(ws *websocket.Conn) {
+				m, err := protocol.ReadControl(ws)
+				if err != nil {
+					return
+				}
+				protocol.WriteControl(ws, protocol.Message{
+					V: protocol.Version, Type: protocol.TypeResponseStart,
+					ID: m.ID, Status: status, Headers: http.Header{},
+				})
+			})
+			defer cleanup()
+			_, _, body, err := s.RoundTrip(context.Background(), requestMsg(31), nil)
+			if err == nil || !strings.Contains(err.Error(), "invalid response status") {
+				if body != nil {
+					body.Close()
+				}
+				t.Fatalf("status %d harus ditolak, got body=%v err=%v", status, body != nil, err)
+			}
+		})
 	}
 }
 

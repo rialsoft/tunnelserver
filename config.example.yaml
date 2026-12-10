@@ -2,6 +2,7 @@
 # Generate hashes with: tunnelserver -hash <token>   (see README)
 # Format: sha256:<32 hex chars salt>:<64 hex chars digest>
 listen: ":8080"
+# Must be loopback (127.0.0.0/8, ::1 or localhost); exposed admin APIs are refused.
 admin_listen: "127.0.0.1:9090"
 base_url: "http://localhost:8080"
 log_level: "info"
@@ -12,7 +13,10 @@ token_hashes:
   - "sha256:cccccccccccccccccccccccccccccccc:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
 allowed_origins: []
-# Only these proxy IPs may override X-Forwarded-For. Empty means trust nobody.
+# Only these proxy IPs may supply X-Forwarded-For. Empty means trust nobody.
+# The reverse proxy MUST overwrite this header with the real client IP
+# (Nginx: proxy_set_header X-Forwarded-For $remote_addr;
+#  Caddy: header_up X-Forwarded-For {client_ip}), never append to it.
 trusted_proxies:
   - "127.0.0.1/32"
 

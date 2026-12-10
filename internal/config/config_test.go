@@ -80,6 +80,43 @@ func TestEnvTokenHashes(t *testing.T) {
 	}
 }
 
+func TestPartialNestedYAMLKeepsDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	data := `limits:
+  max_streams: 64
+rate_limit:
+  per_tunnel_burst: 7
+acl:
+  blacklist:
+    - "203.0.113.0/24"
+`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Limits.MaxStreams != 64 {
+		t.Fatalf("max_streams = %d", c.Limits.MaxStreams)
+	}
+	if c.Limits.MaxRequestBodyBytes != 33554432 || c.Limits.MaxResponseBodyBytes != 67108864 {
+		t.Fatalf("byte limits were zeroed: %+v", c.Limits)
+	}
+	if c.RateLimit.PerTunnelBurst != 7 || c.RateLimit.GlobalPerIPRate != 100 ||
+		c.RateLimit.GlobalPerIPBurst != 200 || c.RateLimit.PerTunnelRate != 50 {
+		t.Fatalf("partial rate_limit zeroed defaults: %+v", c.RateLimit)
+	}
+	if len(c.ACL.Blacklist) != 1 || c.ACL.Blacklist[0] != "203.0.113.0/24" {
+		t.Fatalf("acl = %+v", c.ACL)
+	}
+	withValidTokens(&c)
+	if err := c.Validate(); err != nil {
+		t.Fatalf("partial config must remain valid: %v", err)
+	}
+}
+
 func TestValidateRejectsBadValues(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -102,6 +139,25 @@ func TestValidateRejectsBadValues(t *testing.T) {
 				t.Errorf("%s harus ditolak", tc.name)
 			}
 		})
+	}
+}
+
+func TestValidateRejectsNonLoopbackAdminListen(t *testing.T) {
+	for _, addr := range []string{":9090", "0.0.0.0:9090", "192.168.1.10:9090", "[::]:9090"} {
+		c := Default()
+		withValidTokens(&c)
+		c.AdminListen = addr
+		if err := c.Validate(); err == nil {
+			t.Errorf("admin_listen %q harus ditolak", addr)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:9090", "127.42.0.1:9090", "[::1]:9090", "localhost:9090"} {
+		c := Default()
+		withValidTokens(&c)
+		c.AdminListen = addr
+		if err := c.Validate(); err != nil {
+			t.Errorf("admin_listen %q harus diterima: %v", addr, err)
+		}
 	}
 }
 

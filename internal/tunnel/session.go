@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -18,6 +19,10 @@ func (s *Session) Run(ctx context.Context) error {
 	if s.ws == nil {
 		return fmt.Errorf("session has no websocket")
 	}
+	// Reject oversized frames in the socket reader before it buffers them;
+	// DecodeControl/DecodeChunk alone only check size after ReadMessage has
+	// already allocated the whole frame.
+	s.ws.SetReadLimit(protocol.MaxControlFrameBytes + protocol.IDBytes)
 	s.SetOnline(true)
 	defer func() {
 		s.SetOnline(false)
@@ -115,9 +120,19 @@ func (s *Session) handleFrame(ctx context.Context, mt int, b []byte) error {
 		}
 		switch m.Type {
 		case protocol.TypeResponseStart:
-			s.finishStart(m.ID, streamStart{status: m.Status, header: m.Headers})
+			if m.Status < 100 || m.Status > 999 {
+				// net/http panics on WriteHeader with an out-of-range code;
+				// turn a broken peer response into a stream error instead.
+				if err := s.finishStart(ctx, m.ID, streamStart{err: fmt.Errorf("invalid response status %d", m.Status)}); err != nil {
+					return err
+				}
+			} else if err := s.finishStart(ctx, m.ID, streamStart{status: m.Status, header: m.Headers}); err != nil {
+				return err
+			}
 		case protocol.TypeStreamError:
-			s.finishStart(m.ID, streamStart{err: fmt.Errorf("stream error from client: %s", m.Message)})
+			if err := s.finishStart(ctx, m.ID, streamStart{err: &StreamError{Message: m.Message}}); err != nil {
+				return err
+			}
 		case protocol.TypeError:
 			return fmt.Errorf("client error %s: %s", m.Code, m.Message)
 		case protocol.TypeClose:
@@ -143,17 +158,69 @@ func (s *Session) lookupStream(id uint64) *stream {
 	return st
 }
 
-func (s *Session) finishStart(id uint64, res streamStart) {
+// StreamError is a failure reported by the peer for one stream. It is
+// distinguishable from a transport/session error so it can be counted.
+type StreamError struct {
+	Message string
+}
+
+func (e *StreamError) Error() string {
+	return "stream error from client: " + e.Message
+}
+
+func (s *Session) deliveryTimeout() time.Duration {
+	if s.DeliveryTimeout > 0 {
+		return s.DeliveryTimeout
+	}
+	return 2 * time.Second
+}
+
+func (s *Session) logger() *slog.Logger {
+	if s.Log != nil {
+		return s.Log
+	}
+	return slog.Default()
+}
+
+func (s *Session) finishStart(ctx context.Context, id uint64, res streamStart) error {
 	st := s.lookupStream(id)
 	if st == nil {
-		return
+		return nil
 	}
-	timer := time.NewTimer(s.IdleTimeout)
+	s.mu.Lock()
+	alreadyStarted := st.started
+	st.started = true
+	s.mu.Unlock()
+	if alreadyStarted {
+		// RoundTrip no longer reads st.start. A post-header stream_error
+		// must reach the body reader instead of being queued and lost.
+		if res.err != nil {
+			select {
+			case st.errs <- res.err:
+			default:
+			}
+			return nil
+		}
+		err := fmt.Errorf("duplicate response_start for stream %d", id)
+		s.logger().Warn("protocol error; closing session", "session", s.ID, "error", err)
+		_ = s.stop(err)
+		return err
+	}
+	timer := time.NewTimer(s.deliveryTimeout())
 	defer timer.Stop()
 	select {
 	case st.start <- res:
+		return nil
 	case <-s.closed:
+		return s.err()
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-timer.C:
+		err := fmt.Errorf("timed out delivering response_start for stream %d", id)
+		s.logger().Warn("stream backpressure timeout; closing session",
+			"session", s.ID, "stream", id, "timeout", s.deliveryTimeout(), "error", err)
+		_ = s.stop(err)
+		return err
 	}
 }
 
@@ -162,7 +229,9 @@ func (s *Session) deliver(ctx context.Context, id uint64, payload []byte) error 
 	if st == nil {
 		return nil
 	}
-	timer := time.NewTimer(s.IdleTimeout)
+	// Never let one slow stream hold the socket reader for the whole idle
+	// timeout: that would freeze every other multiplexed stream.
+	timer := time.NewTimer(s.deliveryTimeout())
 	defer timer.Stop()
 	select {
 	case st.data <- payload:
@@ -175,7 +244,11 @@ func (s *Session) deliver(ctx context.Context, id uint64, payload []byte) error 
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return fmt.Errorf("stream idle timeout")
+		err := fmt.Errorf("timed out delivering body chunk for stream %d", id)
+		s.logger().Warn("stream backpressure timeout; closing session",
+			"session", s.ID, "stream", id, "timeout", s.deliveryTimeout(), "error", err)
+		_ = s.stop(err)
+		return err
 	}
 }
 
@@ -218,6 +291,10 @@ func (s *Session) stop(cause error) error {
 			default:
 			}
 			select {
+			case st.errs <- err:
+			default:
+			}
+			select {
 			case st.data <- nil:
 			default:
 			}
@@ -247,6 +324,7 @@ func (s *Session) RoundTrip(ctx context.Context, req protocol.Message, body io.R
 		id:    id,
 		start: make(chan streamStart, 1),
 		data:  make(chan []byte, 16),
+		errs:  make(chan error, 1),
 		last:  time.Now(),
 	}
 
@@ -370,6 +448,13 @@ func (b *streamBody) Read(p []byte) (int, error) {
 		b.pending = b.pending[n:]
 		return n, nil
 	}
+	// A stream_error can arrive after response_start, when nobody reads
+	// st.start anymore. Surface it before returning more body bytes.
+	select {
+	case err := <-b.st.errs:
+		return 0, err
+	default:
+	}
 	// Prefer already-arrived chunks over a concurrent session close: the peer
 	// commonly closes its socket immediately after sending the EOF chunk.
 	if n, ok, eof := b.takeBuffered(p); ok {
@@ -390,7 +475,14 @@ func (b *streamBody) Read(p []byte) (int, error) {
 			b.pending = append(b.pending[:0], chunk[n:]...)
 		}
 		return n, nil
+	case err := <-b.st.errs:
+		return 0, err
 	case <-b.session.closed:
+		select {
+		case err := <-b.st.errs:
+			return 0, err
+		default:
+		}
 		// The close case can win a select even when a queued EOF is ready.
 		if n, ok, eof := b.takeBuffered(p); ok {
 			if eof {

@@ -41,13 +41,50 @@ func TestEmptyWhitelistAllowsAllExceptBlacklist(t *testing.T) {
 func TestPublicIPTrustsProxyOnlyFromTrustedCIDR(t *testing.T) {
 	r := httptest.NewRequest("GET", "/", nil)
 	r.RemoteAddr = "198.51.100.10:1234"
-	r.Header.Set("X-Forwarded-For", "10.1.2.3, 4.5.6.7")
+	// Reverse proxies append their peer as the last hop; the real client is
+	// the rightmost entry that is not itself a trusted proxy.
+	r.Header.Set("X-Forwarded-For", "10.1.2.3, 198.51.100.10")
 	trusted := []*net.IPNet{{IP: net.ParseIP("198.51.100.0"), Mask: net.CIDRMask(24, 32)}}
 	if got := PublicIP(r, trusted); !got.Equal(net.ParseIP("10.1.2.3")) {
 		t.Fatalf("got %v", got)
 	}
 	if got := PublicIP(r, nil); !got.Equal(net.ParseIP("198.51.100.10")) {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestPublicIPIgnoresSpoofedFirstXFFEntry(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "198.51.100.10:1234"
+	// $proxy_add_x_forwarded_for appends the real peer after any client-
+	// supplied value. Trusting the first entry would let the client pick
+	// its own ACL/rate-limit bucket (e.g. a whitelisted private IP).
+	r.Header.Set("X-Forwarded-For", "10.0.0.1, 203.0.113.5")
+	trusted := []*net.IPNet{{IP: net.ParseIP("198.51.100.0"), Mask: net.CIDRMask(24, 32)}}
+	if got := PublicIP(r, trusted); !got.Equal(net.ParseIP("203.0.113.5")) {
+		t.Fatalf("spoofed first entry was trusted: got %v", got)
+	}
+}
+
+func TestPublicIPAllTrustedHopsFallsBackToLeftmost(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "198.51.100.10:1234"
+	r.Header.Set("X-Forwarded-For", "198.51.100.11, 198.51.100.12")
+	trusted := []*net.IPNet{{IP: net.ParseIP("198.51.100.0"), Mask: net.CIDRMask(24, 32)}}
+	if got := PublicIP(r, trusted); !got.Equal(net.ParseIP("198.51.100.11")) {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestTrustedPeer(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "198.51.100.10:1234"
+	trusted := []*net.IPNet{{IP: net.ParseIP("198.51.100.0"), Mask: net.CIDRMask(24, 32)}}
+	if !TrustedPeer(r, trusted) {
+		t.Fatal("proxy peer must be trusted")
+	}
+	if TrustedPeer(r, nil) {
+		t.Fatal("no trusted CIDRs must trust nobody")
 	}
 }
 

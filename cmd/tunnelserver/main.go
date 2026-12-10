@@ -104,11 +104,14 @@ func run(configPath string) error {
 		cfg: cfg, clientStore: clientStore, adminStore: adminStore,
 		m: m, reg: reg, logger: logger, ctx: ctx,
 	}
-	adminAPI := server.NewHandler(reg, m, adminStore, clientStore, time.Now())
+	// Client tokens may read only own status on the public listener; the
+	// admin listener accepts the admin token exclusively.
+	publicAPI := server.NewHandler(reg, m, adminStore, clientStore, time.Now(), true)
+	adminAPI := server.NewHandler(reg, m, adminStore, clientStore, time.Now(), false)
 
 	publicMux := http.NewServeMux()
 	publicMux.HandleFunc(protocol.ControlPath, env.handleWS)
-	publicMux.Handle("GET /api/tunnels/{id}/status", adminAPI)
+	publicMux.Handle("GET /api/tunnels/{id}/status", publicAPI)
 	publicMux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
@@ -199,6 +202,9 @@ func (a *api) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	// Bound the socket reader before reading the register frame: decoding
+	// alone would only reject a huge frame after it was fully buffered.
+	ws.SetReadLimit(protocol.MaxControlFrameBytes + protocol.IDBytes)
 	if ws.Subprotocol() != protocol.Subprotocol {
 		sendControlError(ws, "bad_protocol", "unsupported subprotocol")
 		return
@@ -225,6 +231,7 @@ func (a *api) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.PingInterval = a.cfg.PingInterval
 	s.PongWait = a.cfg.PongWait
 	s.IdleTimeout = a.cfg.StreamIdleTimeout
+	s.Log = a.logger
 	if err := a.reg.Add(s); err != nil {
 		sendControlError(ws, "session_conflict", err.Error())
 		return

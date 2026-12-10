@@ -19,7 +19,7 @@ var (
 	clientHash = auth.HashToken("client-token", []byte("fedcba9876543210"))
 )
 
-func setup(t *testing.T) (*tunnel.Registry, *auth.Store, *auth.Store, http.Handler) {
+func setup(t *testing.T, allowClientTokens bool) (*tunnel.Registry, *auth.Store, *auth.Store, http.Handler) {
 	t.Helper()
 	adminStore, err := auth.NewStore([]string{adminHash})
 	if err != nil {
@@ -41,7 +41,7 @@ func setup(t *testing.T) (*tunnel.Registry, *auth.Store, *auth.Store, http.Handl
 	if err := reg.Add(s2); err != nil {
 		t.Fatal(err)
 	}
-	return reg, adminStore, clientStore, NewHandler(reg, metrics.New(), adminStore, clientStore, time.Now().Add(-time.Hour))
+	return reg, adminStore, clientStore, NewHandler(reg, metrics.New(), adminStore, clientStore, time.Now().Add(-time.Hour), allowClientTokens)
 }
 
 func do(h http.Handler, method, path, bearer string) *httptest.ResponseRecorder {
@@ -55,7 +55,7 @@ func do(h http.Handler, method, path, bearer string) *httptest.ResponseRecorder 
 }
 
 func TestAdminRequiresBearer(t *testing.T) {
-	_, _, _, h := setup(t)
+	_, _, _, h := setup(t, false)
 	rec := do(h, http.MethodGet, "/api/tunnels", "")
 	if rec.Code != 401 {
 		t.Fatalf("got %d", rec.Code)
@@ -66,8 +66,22 @@ func TestAdminRequiresBearer(t *testing.T) {
 	}
 }
 
+func TestAdminListenerRejectsClientTokens(t *testing.T) {
+	_, _, _, h := setup(t, false)
+	for _, path := range []string{"/api/tunnels/s1/status", "/api/tunnels", "/api/status"} {
+		rec := do(h, http.MethodGet, path, "client-token")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("client token accepted on %s: got %d", path, rec.Code)
+		}
+	}
+	rec := do(h, http.MethodDelete, "/api/tunnels/s1", "client-token")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("client token accepted for DELETE: got %d", rec.Code)
+	}
+}
+
 func TestClientCanReadOwnStatus(t *testing.T) {
-	_, _, _, h := setup(t)
+	_, _, _, h := setup(t, true)
 	rec := do(h, http.MethodGet, "/api/tunnels/s1/status", "client-token")
 	if rec.Code != 200 {
 		t.Fatalf("own status got %d: %s", rec.Code, rec.Body.String())
@@ -90,7 +104,7 @@ func TestClientCanReadOwnStatus(t *testing.T) {
 }
 
 func TestAdminCanListAndClose(t *testing.T) {
-	reg, _, _, h := setup(t)
+	reg, _, _, h := setup(t, false)
 	rec := do(h, http.MethodGet, "/api/status", "admin-token")
 	if rec.Code != 200 {
 		t.Fatalf("status got %d", rec.Code)

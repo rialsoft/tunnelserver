@@ -39,6 +39,15 @@ type labeledDuration interface {
 type labeledBytes interface {
 	AddBytesWithLabels(tunnelID, dir string, n int64)
 }
+type streamErrorCounter interface {
+	IncStreamErrors()
+}
+
+func countStreamError(m Metrics) {
+	if c, ok := m.(streamErrorCounter); ok {
+		c.IncStreamErrors()
+	}
+}
 
 type handler struct {
 	reg     *tunnel.Registry
@@ -110,21 +119,37 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// RouteSpec yang sama, sehingga ia bisa memilih rute dengan prefix asli.
 	path := r.URL.Path
 	hasBody := r.ContentLength != 0
+	derivedScheme := "http"
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(h.cfg.BaseURL)), "https://") {
+		derivedScheme = "https"
+	}
 	req := protocol.Message{
 		V: protocol.Version, Type: protocol.TypeRequest,
 		Method: r.Method, Path: path, RawQuery: r.URL.RawQuery,
-		Headers: sanitizeRequestHeaders(r, ip, session.ID),
+		Headers: sanitizeRequestHeaders(r, ip, session.ID, acl.TrustedPeer(r, h.trusted), derivedScheme),
 		HasBody: hasBody,
 	}
 	var body io.Reader
 	var counter *countingReader
 	if hasBody && r.Body != nil {
-		counter = &countingReader{r: io.LimitReader(r.Body, h.cfg.Limits.MaxRequestBodyBytes)}
+		// MaxBytesReader errors (instead of silently truncating) once the
+		// configured request limit is exceeded.
+		counter = &countingReader{r: http.MaxBytesReader(w, r.Body, h.cfg.Limits.MaxRequestBodyBytes)}
 		body = counter
 	}
 
 	status, respHeaders, respBody, err := session.RoundTrip(r.Context(), req, body)
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			finish(h, session, route, http.StatusRequestEntityTooLarge, started, 0, 0)
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		var streamErr *tunnel.StreamError
+		if errors.As(err, &streamErr) {
+			countStreamError(h.m)
+		}
 		code := mapRoundTripError(err)
 		h.log.Warn("tunnel round trip failed", "session", session.ID, "route", route.Prefix, "error", err)
 		finish(h, session, route, code, started, 0, 0)
@@ -132,14 +157,25 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if status < 100 || status > 999 {
+		// Defense in depth: WriteHeader outside this range panics in net/http.
+		h.log.Warn("invalid response status from client", "session", session.ID, "status", status)
+		respBody.Close()
+		finish(h, session, route, http.StatusBadGateway, started, 0, 0)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
 	for k, values := range sanitizeResponseHeaders(respHeaders) {
 		w.Header()[k] = values
 	}
 	w.WriteHeader(status)
 
 	var written int64
+	var failed bool
 	buf := make([]byte, 32<<10)
-	limited := io.LimitReader(respBody, h.cfg.Limits.MaxResponseBodyBytes)
+	// Unlike io.LimitReader, this reader reports an error at the cap so an
+	// oversized upstream response is not reported as a successful 200.
+	limited := &cappedReader{r: respBody, limit: h.cfg.Limits.MaxResponseBodyBytes}
 	for {
 		n, readErr := limited.Read(buf)
 		if n > 0 {
@@ -157,6 +193,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if readErr != nil {
 			h.log.Warn("read tunnel response", "error", readErr)
+			var streamErr *tunnel.StreamError
+			if errors.As(readErr, &streamErr) {
+				countStreamError(h.m)
+			}
+			if errors.Is(readErr, errResponseBodyTooLarge) {
+				failed = true
+			}
 			break
 		}
 	}
@@ -165,7 +208,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if counter != nil {
 		requestBytes = counter.n
 	}
-	finish(h, session, route, status, started, requestBytes, written)
+	recordedStatus := status
+	if failed {
+		// Headers may already be on the wire, but do not report success.
+		recordedStatus = http.StatusBadGateway
+	}
+	finish(h, session, route, recordedStatus, started, requestBytes, written)
 }
 
 func finish(h *handler, s *tunnel.Session, route protocol.RouteSpec, status int, started time.Time, reqBytes, respBytes int64) {
@@ -208,7 +256,7 @@ func mapRoundTripError(err error) int {
 	return http.StatusBadGateway
 }
 
-func sanitizeRequestHeaders(r *http.Request, ip net.IP, sessionID string) http.Header {
+func sanitizeRequestHeaders(r *http.Request, ip net.IP, sessionID string, trustProxy bool, derivedScheme string) http.Header {
 	out := make(http.Header, len(r.Header)+4)
 	for k, values := range r.Header {
 		canonical := http.CanonicalHeaderKey(k)
@@ -224,9 +272,13 @@ func sanitizeRequestHeaders(r *http.Request, ip net.IP, sessionID string) http.H
 	if ip != nil {
 		out.Set("X-Forwarded-For", ip.String())
 	}
-	proto := r.Header.Get("X-Forwarded-Proto")
-	if proto == "" {
-		proto = "http"
+	// A caller-controlled X-Forwarded-Proto must never choose the scheme
+	// advertised to the upstream app unless the TCP peer is trusted.
+	proto := derivedScheme
+	if trustProxy {
+		if incoming := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); incoming != "" {
+			proto = strings.TrimSpace(strings.Split(incoming, ",")[0])
+		}
 	}
 	out.Set("X-Forwarded-Proto", proto)
 	out.Set("X-Forwarded-Host", r.Host)
@@ -246,6 +298,33 @@ func sanitizeResponseHeaders(src http.Header) http.Header {
 		}
 	}
 	return out
+}
+
+var errResponseBodyTooLarge = errors.New("response body exceeds configured limit")
+
+// cappedReader reads at most limit bytes and returns an error as soon as the
+// underlying reader has more data. It can return one final short read with
+// the error, so callers write only the bytes below the cap.
+type cappedReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	budget := c.limit + 1 - c.read
+	if budget <= 0 {
+		return 0, errResponseBodyTooLarge
+	}
+	if int64(len(p)) > budget {
+		p = p[:budget]
+	}
+	n, err := c.r.Read(p)
+	c.read += int64(n)
+	if c.read > c.limit {
+		return n - 1, errResponseBodyTooLarge
+	}
+	return n, err
 }
 
 type countingReader struct {
