@@ -234,6 +234,9 @@ func validatePrefix(p string) error {
 	if p == "" || p[0] != '/' || p == "/" {
 		return fmt.Errorf("prefix must start with / and not be /: %q", p)
 	}
+	if strings.HasSuffix(p, "/") && p != "/" {
+		return fmt.Errorf("prefix must not end with /: %q", p)
+	}
 	if strings.Contains(p, "..") || strings.ContainsAny(p, "?#") {
 		return fmt.Errorf("invalid prefix %q", p)
 	}

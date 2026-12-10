@@ -27,6 +27,15 @@ func TestValidateRoutesRejectsBadPrefix(t *testing.T) {
 	}
 }
 
+func TestValidateRoutesRejectsTrailingSlash(t *testing.T) {
+	if err := ValidateRoutes([]protocol.RouteSpec{{Prefix: "/api/", Target: "http://127.0.0.1:1"}}, true); err == nil {
+		t.Fatal("/api/ harus ditolak")
+	}
+	if err := ValidateRoutes([]protocol.RouteSpec{{Prefix: "/api", Target: "http://127.0.0.1:1"}}, true); err != nil {
+		t.Fatalf("/api harus diterima: %v", err)
+	}
+}
+
 func TestValidateRoutesRejectsBadTargetAndDuplicates(t *testing.T) {
 	bad := []string{"ftp://127.0.0.1:1", "://", "", "http://"}
 	for _, target := range bad {

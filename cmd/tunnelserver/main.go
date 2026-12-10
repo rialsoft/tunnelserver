@@ -242,6 +242,7 @@ func (a *api) handleWS(w http.ResponseWriter, r *http.Request) {
 		SessionID: id, Routes: register.Routes, BaseURL: baseURL,
 	}); err != nil {
 		a.reg.Remove(id)
+		a.m.SetActiveTunnels(a.reg.Count())
 		return
 	}
 	a.m.SetActiveTunnels(a.reg.Count())
