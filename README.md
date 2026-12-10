@@ -1,3 +1,5 @@
+![RaylTunnel server](assets/banner.webp)
+
 # tunnelserver
 
 Server for RaylTunnel: authenticated WebSocket sessions that multiplex public HTTP requests to a client-side local service (Ollama, a dev server, etc.).
