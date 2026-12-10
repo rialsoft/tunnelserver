@@ -380,7 +380,9 @@ func TestIngressRouteMatching(t *testing.T) {
 	}
 	select {
 	case got := <-seen:
-		if got != "s2:/chat" {
+		// Server mengirim path publik apa adanya; client yang melakukan strip
+		// sesuai RouteSpec agar bisa memilih rute berdasarkan prefix asli.
+		if got != "s2:/api/v1/chat" {
 			t.Fatalf("routing = %q", got)
 		}
 	case <-time.After(2 * time.Second):

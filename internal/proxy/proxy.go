@@ -106,10 +106,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Kirim path publik apa adanya. Client melakukan StripPath berdasarkan
+	// RouteSpec yang sama, sehingga ia bisa memilih rute dengan prefix asli.
 	path := r.URL.Path
-	if route.StripPrefix {
-		path = protocol.StripPath(path, route.Prefix)
-	}
 	hasBody := r.ContentLength != 0
 	req := protocol.Message{
 		V: protocol.Version, Type: protocol.TypeRequest,
