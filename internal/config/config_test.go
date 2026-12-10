@@ -44,7 +44,7 @@ func TestEnvOverridesYAML(t *testing.T) {
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("AITUNNEL_LISTEN", ":9100")
+	t.Setenv("RAYLTUNNEL_LISTEN", ":9100")
 	c, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -59,8 +59,8 @@ func TestEnvOverridesYAML(t *testing.T) {
 
 func TokenHashesFromEnv(t *testing.T) {
 	t.Helper()
-	t.Setenv("AITUNNEL_TOKEN_HASHES", validHash)
-	t.Setenv("AITUNNEL_ADMIN_TOKEN_HASH", validHash)
+	t.Setenv("RAYLTUNNEL_TOKEN_HASHES", validHash)
+	t.Setenv("RAYLTUNNEL_ADMIN_TOKEN_HASH", validHash)
 }
 
 func TestEnvTokenHashes(t *testing.T) {

@@ -37,7 +37,7 @@ func (b *bucket) allow(now time.Time) (bool, time.Duration) {
 	if seconds <= 0 {
 		seconds = 1 / b.rate
 	}
-	return false, time.Duration(math.Ceil(seconds*float64(time.Second)))
+	return false, time.Duration(math.Ceil(seconds * float64(time.Second)))
 }
 
 // Registry holds independent buckets per public IP and per (session, route).

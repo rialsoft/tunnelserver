@@ -99,8 +99,8 @@ func TestHandleWSSetsControlReadLimit(t *testing.T) {
 }
 
 func TestBuildAndConfigSmoke(t *testing.T) {
-	t.Setenv("AITUNNEL_TOKEN_HASHES", testHash)
-	t.Setenv("AITUNNEL_ADMIN_TOKEN_HASH", testHash)
+	t.Setenv("RAYLTUNNEL_TOKEN_HASHES", testHash)
+	t.Setenv("RAYLTUNNEL_ADMIN_TOKEN_HASH", testHash)
 
 	c, err := config.Load("")
 	if err != nil {

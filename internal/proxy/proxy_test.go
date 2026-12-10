@@ -326,7 +326,7 @@ func TestProxyAbortsOnMidStreamErrorAndCountsIt(t *testing.T) {
 		t.Fatal("proxy tidak berhenti setelah stream_error di tengah response")
 	}
 	if got := m.streamErrors.Load(); got != 1 {
-		t.Fatalf("aitunnel_stream_errors_total = %d, want 1", got)
+		t.Fatalf("rayltunnel_stream_errors_total = %d, want 1", got)
 	}
 }
 
@@ -499,8 +499,8 @@ func TestHopByHopHeadersStripped(t *testing.T) {
 	if got := m.Headers.Get("X-Forwarded-For"); got != "198.51.100.20" {
 		t.Errorf("X-Forwarded-For = %q", got)
 	}
-	if got := m.Headers.Get("X-Aitunnel-Session"); got != "s1" {
-		t.Errorf("X-Aitunnel-Session = %q", got)
+	if got := m.Headers.Get("X-Rayltunnel-Session"); got != "s1" {
+		t.Errorf("X-Rayltunnel-Session = %q", got)
 	}
 	if got := m.Headers.Get("X-Forwarded-Host"); got != "public.example" {
 		t.Errorf("X-Forwarded-Host = %q", got)

@@ -262,7 +262,7 @@ func sanitizeRequestHeaders(r *http.Request, ip net.IP, sessionID string, trustP
 		canonical := http.CanonicalHeaderKey(k)
 		if hopByHop[canonical] || canonical == "Host" || canonical == "X-Forwarded-For" ||
 			canonical == "X-Forwarded-Proto" || canonical == "X-Forwarded-Host" ||
-			canonical == "X-Aitunnel-Session" {
+			canonical == "X-Rayltunnel-Session" {
 			continue
 		}
 		for _, v := range values {
@@ -282,7 +282,7 @@ func sanitizeRequestHeaders(r *http.Request, ip net.IP, sessionID string, trustP
 	}
 	out.Set("X-Forwarded-Proto", proto)
 	out.Set("X-Forwarded-Host", r.Host)
-	out.Set("X-Aitunnel-Session", sessionID)
+	out.Set("X-Rayltunnel-Session", sessionID)
 	return out
 }
 

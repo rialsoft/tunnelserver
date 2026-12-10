@@ -1,6 +1,8 @@
 # tunnelserver
 
-Server for AITunnel: authenticated WebSocket sessions that multiplex public HTTP requests to a client-side local service (Ollama, a dev server, etc.).
+Server for RaylTunnel: authenticated WebSocket sessions that multiplex public HTTP requests to a client-side local service (Ollama, a dev server, etc.).
+
+Client repository: [rialsoft/tunnelclient](https://github.com/rialsoft/tunnelclient).
 
 ## Features
 
@@ -28,7 +30,7 @@ Generate a token hash and put it in `token_hashes` (client) or `admin_token_hash
 # sha256:<32 hex salt>:<64 hex digest>
 ```
 
-Environment overrides: `AITUNNEL_LISTEN`, `AITUNNEL_ADMIN_LISTEN`, `AITUNNEL_ADMIN_TOKEN_HASH`, `AITUNNEL_TOKEN_HASHES` (comma-separated), `AITUNNEL_BASE_URL`, `AITUNNEL_ALLOW_NON_LOOPBACK`.
+Environment overrides: `RAYLTUNNEL_LISTEN`, `RAYLTUNNEL_ADMIN_LISTEN`, `RAYLTUNNEL_ADMIN_TOKEN_HASH`, `RAYLTUNNEL_TOKEN_HASHES` (comma-separated), `RAYLTUNNEL_BASE_URL`, `RAYLTUNNEL_ALLOW_NON_LOOPBACK`.
 
 Defaults: public `:8080`, admin `127.0.0.1:9090`, 32 MiB request / 64 MiB response bodies, 32 concurrent streams, 30s ping / 60s pong wait / 120s stream idle timeout.
 
@@ -37,12 +39,12 @@ Defaults: public `:8080`, admin `127.0.0.1:9090`, 32 MiB request / 64 MiB respon
 ```sh
 tunnelclient connect \
   -server https://tunnel.example.com \
-  -token "$AITUNNEL_TOKEN" \
+  -token "$RAYLTUNNEL_TOKEN" \
   -route /ollama=http://127.0.0.1:11434
 ```
 
 The client turns this base URL into the WebSocket control URL
-`wss://tunnel.example.com/_aitunnel/connect` automatically.
+`wss://tunnel.example.com/_rayltunnel/connect` automatically.
 
 Requests to `https://tunnel.example.com/ollama/v1/chat` arrive at the client as `POST /v1/chat` (because `strip_prefix: true`). Add `--route /api=http://127.0.0.1:3000:nostrip` to keep the prefix.
 
@@ -87,7 +89,7 @@ Both lists contain CIDR blocks (IPv4 and IPv6 both work). The rules are:
 - `blacklist` is evaluated first and always wins — an IP present in both lists is denied.
 - An empty `whitelist` allows every IP except those explicitly blacklisted. A non-empty whitelist allows **only** matching IPs.
 - The IP used is the real public client IP. `X-Forwarded-For` is consulted only when the immediate TCP peer falls inside `trusted_proxies`; the chain is then scanned from the right, skipping trusted hops. A spoofed leftmost value is therefore ignored. This is why the proxy must **overwrite** XFF, as shown above.
-- A denied request returns `403 Forbidden` and increments `aitunnel_blocked_total{reason="acl"}`.
+- A denied request returns `403 Forbidden` and increments `rayltunnel_blocked_total{reason="acl"}`.
 
 Example — allow the office range and a VPN subnet, but deny one noisy host even though it is inside the allowed range:
 
@@ -107,7 +109,7 @@ Save it as `server.yaml`, run `./tunnelserver -config server.yaml`, then observe
 
 ```sh
 curl -i https://tunnel.example.com/ollama/api/tags   # 403 from a denied IP
-curl -s http://127.0.0.1:9090/metrics | grep aitunnel_blocked_total
+curl -s http://127.0.0.1:9090/metrics | grep rayltunnel_blocked_total
 ```
 
 Leaving both lists empty disables filtering (the default). Invalid CIDR entries prevent startup instead of being silently ignored.
@@ -122,7 +124,7 @@ Every public request is checked against two independent token buckets:
 | Per tunnel and route | session ID + route prefix | `per_tunnel_rate`, `per_tunnel_burst` | `50` tokens/s, burst `100` |
 
 - `..._rate` is the number of tokens refilled per second; `..._burst` is the maximum number of tokens a bucket can hold, so it also sets the size of an instantaneous burst.
-- A request consumes one token from **both** buckets. When either bucket is empty the server returns `429 Too Many Requests` with a `Retry-After` header in seconds and increments `aitunnel_blocked_total{reason="rate_limit"}`.
+- A request consumes one token from **both** buckets. When either bucket is empty the server returns `429 Too Many Requests` with a `Retry-After` header in seconds and increments `rayltunnel_blocked_total{reason="rate_limit"}`.
 - Buckets are created on first use and removed after 10 minutes of inactivity; cleanup runs once a minute.
 - Setting a rate or burst to `0` disables that bucket (unlimited), which is useful in a fully trusted LAN.
 
@@ -142,7 +144,7 @@ Verify with a short burst and the metrics endpoint:
 for i in $(seq 1 12); do
   curl -s -o /dev/null -w '%{http_code}\n' https://tunnel.example.com/ollama/api/tags
 done
-curl -s http://127.0.0.1:9090/metrics | grep aitunnel_blocked_total
+curl -s http://127.0.0.1:9090/metrics | grep rayltunnel_blocked_total
 ```
 
 Because the global bucket is keyed by public IP, the reverse proxy must overwrite `X-Forwarded-For` as described earlier — otherwise every client shares a single bucket.
@@ -156,7 +158,7 @@ Because the global bucket is keyed by public IP, the reverse proxy must overwrit
 - **Stream limits.** `limits.max_streams` (default 32) caps concurrent streams per session. WebSocket frames are size-limited before being buffered, and an idle stream is closed after `stream_idle_timeout` (default 120s); `ping_interval` / `pong_wait` detect dead connections.
 - **Header hygiene.** Hop-by-hop headers, `Host` and caller-supplied `X-Forwarded-*` values are stripped or overwritten before forwarding. `X-Forwarded-Proto` is honoured only from a trusted proxy; otherwise it is derived from `base_url`.
 - **Origin check.** WebSocket upgrades with an `Origin` header are accepted only when the origin matches `allowed_origins`; a missing `Origin` (normal for CLI clients) is allowed.
-- **Observability.** The `/metrics` endpoint exposes `aitunnel_tunnels_active`, `aitunnel_ws_connections_total`, `aitunnel_requests_total`, `aitunnel_request_duration_seconds`, `aitunnel_request_bytes_total`, `aitunnel_response_bytes_total`, `aitunnel_blocked_total` and `aitunnel_stream_errors_total`.
+- **Observability.** The `/metrics` endpoint exposes `rayltunnel_tunnels_active`, `rayltunnel_ws_connections_total`, `rayltunnel_requests_total`, `rayltunnel_request_duration_seconds`, `rayltunnel_request_bytes_total`, `rayltunnel_response_bytes_total`, `rayltunnel_blocked_total` and `rayltunnel_stream_errors_total`.
 
 ## Status and admin API
 
@@ -179,8 +181,8 @@ No route → 404, ACL deny → 403, rate limit → 429 + `Retry-After`, stream/s
 ```sh
 docker build -t tunnelserver .
 docker run --rm -p 8080:8080 -p 127.0.0.1:9090:9090 \
-  -e AITUNNEL_TOKEN_HASHES='sha256:...' \
-  -e AITUNNEL_ADMIN_TOKEN_HASH='sha256:...' tunnelserver
+  -e RAYLTUNNEL_TOKEN_HASHES='sha256:...' \
+  -e RAYLTUNNEL_ADMIN_TOKEN_HASH='sha256:...' tunnelserver
 ```
 
 ## Contributors

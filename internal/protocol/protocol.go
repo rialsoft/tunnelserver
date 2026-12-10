@@ -1,4 +1,4 @@
-// Package protocol defines the versioned AITunnel wire contract.
+// Package protocol defines the versioned RaylTunnel wire contract.
 // This file is intentionally kept byte-for-byte identical in the
 // tunnelserver and tunnelclient repositories.
 package protocol
@@ -17,8 +17,8 @@ import (
 
 const (
 	Version              = 1
-	Subprotocol          = "aitunnel.1"
-	ControlPath          = "/_aitunnel/connect"
+	Subprotocol          = "rayltunnel.1"
+	ControlPath          = "/_rayltunnel/connect"
 	MaxControlFrameBytes = 1 << 20   // 1 MiB
 	MaxChunkBytes        = 256 << 10 // 256 KiB
 	IDBytes              = 8         // uint64, big-endian

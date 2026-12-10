@@ -22,9 +22,9 @@ func TestMetricsExposition(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 	for _, s := range []string{
-		"aitunnel_requests_total", "aitunnel_blocked_total", "aitunnel_tunnels_active",
-		"aitunnel_ws_connections_total", "aitunnel_response_bytes_total",
-		"aitunnel_request_duration_seconds",
+		"rayltunnel_requests_total", "rayltunnel_blocked_total", "rayltunnel_tunnels_active",
+		"rayltunnel_ws_connections_total", "rayltunnel_response_bytes_total",
+		"rayltunnel_request_duration_seconds",
 	} {
 		if !strings.Contains(rec.Body.String(), s) {
 			t.Errorf("metrik %s tidak ada", s)

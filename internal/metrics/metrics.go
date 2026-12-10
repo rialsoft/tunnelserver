@@ -1,4 +1,4 @@
-// Package metrics exposes AITunnel Prometheus metrics from a private registry.
+// Package metrics exposes RaylTunnel Prometheus metrics from a private registry.
 package metrics
 
 import (
@@ -12,7 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// Metrics holds the AITunnel collectors and the HTTP exposition handler.
+// Metrics holds the RaylTunnel collectors and the HTTP exposition handler.
 type Metrics struct {
 	reg *prometheus.Registry
 
@@ -33,29 +33,29 @@ func New() *Metrics {
 	m := &Metrics{
 		reg: prometheus.NewRegistry(),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "aitunnel_requests_total", Help: "Total proxied HTTP requests.",
+			Name: "rayltunnel_requests_total", Help: "Total proxied HTTP requests.",
 		}, []string{"tunnel", "route", "status"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name: "aitunnel_request_duration_seconds", Help: "Proxied request duration.",
+			Name: "rayltunnel_request_duration_seconds", Help: "Proxied request duration.",
 			Buckets: prometheus.DefBuckets,
 		}, []string{"tunnel", "route"}),
 		requestBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "aitunnel_request_bytes_total", Help: "Request body bytes forwarded.",
+			Name: "rayltunnel_request_bytes_total", Help: "Request body bytes forwarded.",
 		}, []string{"tunnel"}),
 		responseBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "aitunnel_response_bytes_total", Help: "Response body bytes returned.",
+			Name: "rayltunnel_response_bytes_total", Help: "Response body bytes returned.",
 		}, []string{"tunnel"}),
 		blocked: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "aitunnel_blocked_total", Help: "Requests blocked by policy.",
+			Name: "rayltunnel_blocked_total", Help: "Requests blocked by policy.",
 		}, []string{"reason"}),
 		streamErrors: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "aitunnel_stream_errors_total", Help: "Client stream errors.",
+			Name: "rayltunnel_stream_errors_total", Help: "Client stream errors.",
 		}),
 		tunnelsActive: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "aitunnel_tunnels_active", Help: "Currently registered tunnels.",
+			Name: "rayltunnel_tunnels_active", Help: "Currently registered tunnels.",
 		}),
 		wsConnections: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "aitunnel_ws_connections_total", Help: "Accepted WebSocket connections.",
+			Name: "rayltunnel_ws_connections_total", Help: "Accepted WebSocket connections.",
 		}),
 	}
 	m.reg.MustRegister(

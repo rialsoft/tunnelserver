@@ -227,16 +227,16 @@ func Load(path string) (Config, error) {
 }
 
 func applyEnv(c *Config) error {
-	if v := os.Getenv("AITUNNEL_LISTEN"); v != "" {
+	if v := os.Getenv("RAYLTUNNEL_LISTEN"); v != "" {
 		c.Listen = v
 	}
-	if v := os.Getenv("AITUNNEL_ADMIN_LISTEN"); v != "" {
+	if v := os.Getenv("RAYLTUNNEL_ADMIN_LISTEN"); v != "" {
 		c.AdminListen = v
 	}
-	if v := os.Getenv("AITUNNEL_ADMIN_TOKEN_HASH"); v != "" {
+	if v := os.Getenv("RAYLTUNNEL_ADMIN_TOKEN_HASH"); v != "" {
 		c.AdminTokenHash = v
 	}
-	if v := os.Getenv("AITUNNEL_TOKEN_HASHES"); v != "" {
+	if v := os.Getenv("RAYLTUNNEL_TOKEN_HASHES"); v != "" {
 		parts := strings.Split(v, ",")
 		c.TokenHashes = c.TokenHashes[:0]
 		for _, p := range parts {
@@ -245,13 +245,13 @@ func applyEnv(c *Config) error {
 			}
 		}
 	}
-	if v := os.Getenv("AITUNNEL_BASE_URL"); v != "" {
+	if v := os.Getenv("RAYLTUNNEL_BASE_URL"); v != "" {
 		c.BaseURL = v
 	}
-	if v := os.Getenv("AITUNNEL_ALLOW_NON_LOOPBACK"); v != "" {
+	if v := os.Getenv("RAYLTUNNEL_ALLOW_NON_LOOPBACK"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
-			return fmt.Errorf("AITUNNEL_ALLOW_NON_LOOPBACK: %w", err)
+			return fmt.Errorf("RAYLTUNNEL_ALLOW_NON_LOOPBACK: %w", err)
 		}
 		c.AllowNonLoopbackTargets = b
 	}

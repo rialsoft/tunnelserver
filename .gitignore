@@ -1,0 +1,5 @@
+# Local planning/agent files are not part of the shipped repository.
+docs/
+AGENTS.md
+AGENT.md
+agents.md
