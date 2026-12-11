@@ -3,3 +3,6 @@ docs/
 AGENTS.md
 AGENT.md
 agents.md
+
+# Local build artifacts
+/tunnelserver

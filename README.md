@@ -6,6 +6,24 @@ Server for RaylTunnel: authenticated WebSocket sessions that multiplex public HT
 
 Client repository: [rialsoft/tunnelclient](https://github.com/rialsoft/tunnelclient).
 
+## Installation
+
+Install the latest published release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rialsoft/tunnelserver/main/install.sh | sh
+```
+
+The script detects Linux/macOS and amd64/arm64, verifies the SHA-256 checksum, and installs to `/usr/local/bin`. If that directory is not writable it falls back to `~/.local/bin` and prints a PATH hint. Set `RAYLTUNNEL_INSTALL_DIR` to override the destination. It needs only `curl` or `wget`, plus `sha256sum` (Linux, including RHEL/CentOS/Fedora) or `shasum` (macOS) — no `jq`, Homebrew, or sudo required.
+
+### Quick start after install
+
+```sh
+tunnelserver -hash 'my-secret-token'   # prints sha256:<salt>:<digest>
+# put that hash in token_hashes in config.yaml, then start the server:
+tunnelserver -config config.yaml
+```
+
 ## Features
 
 - One WebSocket control connection per client; uint64-tagged binary chunks allow interleaved streams and streaming SSE responses.
