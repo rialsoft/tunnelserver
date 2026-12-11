@@ -19,7 +19,7 @@ The script detects Linux/macOS and amd64/arm64, verifies the SHA-256 checksum, a
 ### Quick start after install
 
 ```sh
-tunnelserver -hash 'my-secret-token'   # prints sha256:<salt>:<digest>
+tunnelserver -hash 'token1234'   # prints sha256:<salt>:<digest>
 # put that hash in token_hashes in config.yaml, then start the server:
 tunnelserver -config config.yaml
 ```
@@ -46,7 +46,7 @@ Flags: `-config <path>`, `-hash <token>` (prints a salted hash), `-version`.
 Generate a token hash and put it in `token_hashes` (client) or `admin_token_hash` (admin):
 
 ```sh
-./tunnelserver -hash 'my-secret-token'
+./tunnelserver -hash 'token1234'
 # sha256:<32 hex salt>:<64 hex digest>
 ```
 
@@ -171,7 +171,7 @@ Because the global bucket is keyed by public IP, the reverse proxy must overwrit
 
 ## Other security controls
 
-- **Client authentication.** Generate a hash with `./tunnelserver -hash 'my-secret-token'` and place it in `token_hashes`. Hashes have the form `sha256:<salt>:<digest>`; verification is constant-time and raw tokens are never logged. Several hashes may be listed to support multiple clients.
+- **Client authentication.** Generate a hash with `./tunnelserver -hash 'token1234'` and place it in `token_hashes`. Hashes have the form `sha256:<salt>:<digest>`; verification is constant-time and raw tokens are never logged. Several hashes may be listed to support multiple clients.
 - **SSRF protection.** Route targets registered by clients must be loopback (`127.0.0.0/8`, `::1`, `localhost`). Only set `allow_non_loopback_targets: true` if the client machine is fully trusted.
 - **Admin API isolation.** `admin_listen` must bind to a loopback address; the validator rejects `:9090`, `0.0.0.0:9090` and other public binds. The admin Bearer token is separate from client tokens.
 - **Body limits.** Requests above `limits.max_request_body_bytes` (default 32 MiB) return `413` instead of being silently truncated. Responses above `limits.max_response_body_bytes` (default 64 MiB) abort the stream and are recorded as a failure, never as a successful `200`.
