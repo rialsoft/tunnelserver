@@ -874,3 +874,30 @@ func TestResponseHeadersSanitized(t *testing.T) {
 		t.Fatal("Connection tidak boleh diteruskan")
 	}
 }
+
+func TestFinishUsesStableTokenLabel(t *testing.T) {
+	m := &labeledCountingMetrics{}
+	h := &handler{m: m, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	route := protocol.RouteSpec{Prefix: "/api"}
+	started := time.Now()
+	// A reconnecting client gets a fresh session ID every time. All those
+	// requests must collapse onto one bounded Prometheus label set.
+	for i := 0; i < 20; i++ {
+		s := tunnel.NewSession(fmt.Sprintf("session-%d", i), "abc12345", []protocol.RouteSpec{route}, nil)
+		finish(h, s, route, http.StatusOK, started, 0, 0)
+	}
+	m.mu.Lock()
+	labels := append([][3]string(nil), m.requestLabels...)
+	m.mu.Unlock()
+	if len(labels) != 20 {
+		t.Fatalf("got %d request samples, want 20", len(labels))
+	}
+	for _, got := range labels {
+		if got[0] != "abc12345" {
+			t.Fatalf("metric tunnel label = %q, want stable token label %q", got[0], "abc12345")
+		}
+		if got[1] != "/api" || got[2] != "200" {
+			t.Fatalf("unexpected metric labels: %q", got)
+		}
+	}
+}

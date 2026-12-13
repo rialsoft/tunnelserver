@@ -223,32 +223,36 @@ func finish(h *handler, s *tunnel.Session, route protocol.RouteSpec, status int,
 	code := strconv.Itoa(status)
 	// Blocked requests can be rejected before a tunnel or route is known;
 	// keep their labels empty instead of dereferencing a nil session.
-	tunnelID, routePrefix := "", ""
+	// Session IDs change on every reconnect, so using them here would create
+	// a new Prometheus time series forever. The token label is already a
+	// stable 8-hex hash, which keeps the label set bounded by configured
+	// tokens rather than by reconnect count.
+	tokenLabel, routePrefix := "", ""
 	if s != nil {
-		tunnelID = s.ID
+		tokenLabel = s.TokenLabel
 		routePrefix = route.Prefix
 	}
 	if lm, ok := h.m.(labeledMetrics); ok {
-		lm.IncRequestWithLabels(tunnelID, routePrefix, code)
+		lm.IncRequestWithLabels(tokenLabel, routePrefix, code)
 	} else {
 		h.m.IncRequest(code)
 	}
 	elapsed := time.Since(started)
 	if lm, ok := h.m.(labeledDuration); ok {
-		lm.ObserveDurationWithLabels(tunnelID, routePrefix, elapsed)
+		lm.ObserveDurationWithLabels(tokenLabel, routePrefix, elapsed)
 	} else {
 		h.m.ObserveDuration(elapsed)
 	}
 	if reqBytes > 0 {
 		if lb, ok := h.m.(labeledBytes); ok {
-			lb.AddBytesWithLabels(tunnelID, "request", reqBytes)
+			lb.AddBytesWithLabels(tokenLabel, "request", reqBytes)
 		} else {
 			h.m.AddBytes("request", reqBytes)
 		}
 	}
 	if respBytes > 0 {
 		if lb, ok := h.m.(labeledBytes); ok {
-			lb.AddBytesWithLabels(tunnelID, "response", respBytes)
+			lb.AddBytesWithLabels(tokenLabel, "response", respBytes)
 		} else {
 			h.m.AddBytes("response", respBytes)
 		}
