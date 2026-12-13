@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/rialsoft/tunnelserver/internal/acl"
 	"github.com/rialsoft/tunnelserver/internal/auth"
 	"github.com/rialsoft/tunnelserver/internal/config"
 	"github.com/rialsoft/tunnelserver/internal/metrics"
 	"github.com/rialsoft/tunnelserver/internal/protocol"
+	"github.com/rialsoft/tunnelserver/internal/ratelimit"
 	"github.com/rialsoft/tunnelserver/internal/server"
 	"github.com/rialsoft/tunnelserver/internal/tunnel"
 )
@@ -129,5 +131,53 @@ func TestBuildAndConfigSmoke(t *testing.T) {
 	}
 	if info, err := os.Stat(bin); err != nil || info.Size() == 0 {
 		t.Fatalf("binary missing or empty: %v", err)
+	}
+}
+
+func testMuxAPI(t *testing.T) (*api, *auth.Store) {
+	t.Helper()
+	store, err := auth.NewStore([]string{testHash})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &api{
+		cfg: config.Default(), clientStore: store, adminStore: store,
+		m: metrics.New(), reg: tunnel.NewRegistry(true),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ctx:    context.Background(),
+	}, store
+}
+
+func TestMetricsNotOnPublicListener(t *testing.T) {
+	env, store := testMuxAPI(t)
+	aclMatcher, err := acl.NewMatcher(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limiter := ratelimit.NewRegistry(env.cfg.RateLimit)
+	defer limiter.Stop()
+	publicAPI := server.NewHandler(env.reg, env.m, store, store, time.Now(), true)
+
+	rec := httptest.NewRecorder()
+	newPublicMux(env, publicAPI, aclMatcher, limiter).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /metrics on public listener: got %d, want 404 or 405", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "rayltunnel_") {
+		t.Fatalf("public /metrics leaked metrics exposition: %s", rec.Body.String())
+	}
+}
+
+func TestMetricsOnAdminListener(t *testing.T) {
+	env, store := testMuxAPI(t)
+	adminAPI := server.NewHandler(env.reg, env.m, store, store, time.Now(), false)
+
+	rec := httptest.NewRecorder()
+	newAdminMux(adminAPI, env.m).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics on admin listener: got %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "rayltunnel_tunnels_active") {
+		t.Fatal("admin /metrics did not expose RaylTunnel metrics")
 	}
 }

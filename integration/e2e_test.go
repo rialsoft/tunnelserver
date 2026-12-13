@@ -302,7 +302,7 @@ func waitReady(inst *serverInstance, child *child) error {
 		if child.hasExited() {
 			return fmt.Errorf("server exited during startup: %s", inst.logs.String())
 		}
-		if probeReady(inst.publicURL+"/metrics", "") &&
+		if probeReady(inst.adminURL+"/metrics", "") &&
 			probeReady(inst.adminURL+"/api/status", inst.adminToken) {
 			return nil
 		}
@@ -536,7 +536,7 @@ func TestEndToEndTunnel(t *testing.T) {
 	})
 
 	t.Run("Metrics", func(t *testing.T) {
-		body := getOK(t, inst.publicURL+"/metrics", "")
+		body := getOK(t, inst.adminURL+"/metrics", "")
 		for _, name := range []string{
 			"rayltunnel_tunnels_active",
 			"rayltunnel_requests_total",
@@ -545,6 +545,16 @@ func TestEndToEndTunnel(t *testing.T) {
 			if !strings.Contains(string(body), name) {
 				t.Fatalf("/metrics is missing %q", name)
 			}
+		}
+	})
+
+	t.Run("MetricsNotPublic", func(t *testing.T) {
+		code, _, body := doGet(t, inst.publicURL+"/metrics", "")
+		if code != http.StatusNotFound && code != http.StatusMethodNotAllowed {
+			t.Fatalf("public /metrics: status %d, want 404 or 405; body: %s", code, body)
+		}
+		if strings.Contains(string(body), "rayltunnel_") {
+			t.Fatalf("public /metrics leaked metrics exposition: %s", body)
 		}
 	})
 

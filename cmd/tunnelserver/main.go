@@ -109,18 +109,8 @@ func run(configPath string) error {
 	publicAPI := server.NewHandler(reg, m, adminStore, clientStore, time.Now(), true)
 	adminAPI := server.NewHandler(reg, m, adminStore, clientStore, time.Now(), false)
 
-	publicMux := http.NewServeMux()
-	publicMux.HandleFunc(protocol.ControlPath, env.handleWS)
-	publicMux.Handle("GET /api/tunnels/{id}/status", publicAPI)
-	publicMux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
-		http.NotFound(w, r)
-	})
-	publicMux.Handle("/metrics", m.Handler())
-	publicMux.Handle("/", proxy.NewHandler(reg, aclMatcher, limiter, m, logger, cfg))
-
-	adminMux := http.NewServeMux()
-	adminMux.Handle("/api/", adminAPI)
-	adminMux.Handle("/metrics", m.Handler())
+	publicMux := newPublicMux(env, publicAPI, aclMatcher, limiter)
+	adminMux := newAdminMux(adminAPI, m)
 
 	publicSrv := &http.Server{
 		Addr: cfg.Listen, Handler: publicMux,
@@ -165,6 +155,32 @@ func run(configPath string) error {
 	}
 	m.SetActiveTunnels(0)
 	return runErr
+}
+
+// newPublicMux wires the internet-facing listener. Prometheus metrics reveal
+// session IDs, route prefixes and traffic volume, so they are served only by
+// the admin listener. The explicit NotFound keeps that guarantee independent
+// of the catch-all proxy handler.
+func newPublicMux(env *api, publicAPI http.Handler, aclMatcher *acl.Matcher, limiter *ratelimit.Registry) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc(protocol.ControlPath, env.handleWS)
+	mux.Handle("GET /api/tunnels/{id}/status", publicAPI)
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.Handle("/", proxy.NewHandler(env.reg, aclMatcher, limiter, env.m, env.logger, env.cfg))
+	return mux
+}
+
+// newAdminMux wires the loopback-only listener used by operators.
+func newAdminMux(adminAPI http.Handler, m *metrics.Metrics) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/api/", adminAPI)
+	mux.Handle("/metrics", m.Handler())
+	return mux
 }
 
 type api struct {
