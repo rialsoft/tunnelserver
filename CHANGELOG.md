@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-13
+
+### Fixed
+
+- Prometheus request, duration and byte metrics now use the stable 8-hex token
+  label instead of the random per-reconnect session ID. Label sets stay bounded
+  by configured tokens instead of growing with every reconnect.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added
